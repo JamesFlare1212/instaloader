@@ -13,7 +13,6 @@ from . import (AbortDownloadException, BadCredentialsException, Instaloader, Ins
                InvalidArgumentException, LoginException, Post, Profile, ProfileNotExistsException, StoryItem,
                TwoFactorAuthRequiredException, __version__, load_structure_from_file)
 from .instaloader import (get_default_session_filename, get_default_stamps_filename)
-from .instaloadercontext import default_user_agent
 from .lateststamps import LatestStamps
 try:
     import browser_cookie3  # type: ignore[import-untyped]
@@ -102,10 +101,10 @@ def get_cookies_from_instagram(domain: str, browser: str, cookie_file: Optional[
                                        "Opera, Opera_GX, Safari and Vivaldi")
 
     cookies = {}
-    browser_cookies = list(supported_browsers[browser](cookie_file=cookie_file))
+    browser_cookies = supported_browsers[browser](cookie_file=cookie_file, domain_name=domain)
 
     for cookie in browser_cookies:
-        if domain in cookie.domain:
+        if cookie.domain.lstrip('.').lower() in (domain, 'www.' + domain) and not cookie.is_expired():
             cookies[cookie.name] = cookie.value
 
     if cookies:
@@ -118,7 +117,7 @@ def get_cookies_from_instagram(domain: str, browser: str, cookie_file: Optional[
 
 
 def import_session(browser: str, instaloader: Instaloader, cookiefile: Optional[str]):
-    cookie = get_cookies_from_instagram('instagram', browser, cookiefile)
+    cookie = get_cookies_from_instagram('instagram.com', browser, cookiefile)
     if cookie is not None:
         instaloader.context.update_cookies(cookie)
         username = instaloader.test_login()
@@ -202,7 +201,7 @@ def _main(instaloader: Instaloader, targetlist: List[str],
         instaloader.context.error("Warning: Login is required to download geotags of posts.")
     # Try block for KeyboardInterrupt (save session on ^C)
     profiles = set()
-    anonymous_retry_profiles = set()
+
     exit_code = ExitCode.SUCCESS
     try:
         # Generate set of profiles, already downloading non-profile targets
@@ -256,33 +255,7 @@ def _main(instaloader: Instaloader, targetlist: List[str],
                     instaloader.download_saved_posts(fast_update=fast_update, max_count=max_count,
                                                      post_filter=post_filter)
                 elif re.match(r"^[A-Za-z0-9._]+$", target):
-                    download_profile_content = download_posts or download_tagged or download_reels or download_igtv
-                    try:
-                        profile = instaloader.check_profile_id(target, latest_stamps)
-                        if instaloader.context.is_logged_in and profile.has_blocked_viewer:
-                            if download_profile_pic or (
-                                download_profile_content and not profile.is_private
-                            ):
-                                raise ProfileNotExistsException("{} blocked you; But we download her anonymously."
-                                                                .format(target))
-                            else:
-                                instaloader.context.error("{} blocked you.".format(target))
-                        else:
-                            profiles.add(profile)
-                    except ProfileNotExistsException as err:
-                        # Not only our profile.has_blocked_viewer condition raises ProfileNotExistsException,
-                        # check_profile_id() also does, since access to blocked profile may be responded with 404.
-                        if instaloader.context.is_logged_in and (download_profile_pic or download_profile_content):
-                            instaloader.context.log(err)
-                            instaloader.context.log("Trying again anonymously, helps in case you are just blocked.")
-                            with instaloader.anonymous_copy() as anonymous_loader:
-                                with instaloader.context.error_catcher():
-                                    anonymous_retry_profiles.add(anonymous_loader.check_profile_id(target,
-                                                                                                   latest_stamps))
-                                    instaloader.context.error("Warning: {} will be downloaded anonymously (\"{}\")."
-                                                              .format(target, err))
-                        else:
-                            raise
+                    profiles.add(instaloader.check_profile_id(target, latest_stamps))
                 else:
                     target_type = {
                         '#': 'hashtag',
@@ -310,21 +283,7 @@ def _main(instaloader: Instaloader, targetlist: List[str],
             latest_stamps=latest_stamps,
             reels=download_reels,
         )
-        if anonymous_retry_profiles:
-            instaloader.context.log("Downloading anonymously: {}"
-                                    .format(' '.join([p.username for p in anonymous_retry_profiles])))
-            with instaloader.anonymous_copy() as anonymous_loader:
-                anonymous_loader.download_profiles(
-                    anonymous_retry_profiles,
-                    download_profile_pic,
-                    download_posts,
-                    download_tagged,
-                    download_igtv,
-                    fast_update=fast_update,
-                    post_filter=post_filter,
-                    latest_stamps=latest_stamps,
-                    reels=download_reels
-                )
+
     except KeyboardInterrupt:
         print("\nInterrupted by user.", file=sys.stderr)
         exit_code = ExitCode.USER_ABORTED
@@ -498,7 +457,7 @@ def main():
                             'when interrupted.')
     g_how.add_argument('--use-aged-resume-files', action='store_true', help=SUPPRESS)
     g_how.add_argument('--user-agent',
-                       help='User Agent to use for HTTP requests. Defaults to \'{}\'.'.format(default_user_agent()))
+                       help='Optional browser User-Agent. By default Camoufox uses its own.')
     g_how.add_argument('-S', '--no-sleep', action='store_true', help=SUPPRESS)
     g_how.add_argument('--max-connection-attempts', metavar='N', type=int, default=3,
                        help='Maximum number of connection attempts until a request is aborted. Defaults to 3. If a '
@@ -511,7 +470,7 @@ def main():
                        help='Comma-separated list of HTTP status codes that cause Instaloader to abort, bypassing all '
                             'retry logic.')
     g_how.add_argument('--no-iphone', action='store_true',
-                        help='Do not attempt to download iPhone version of images and videos.')
+                        help='Compatibility option. The browser backend does not use a mobile API.')
 
     g_misc = parser.add_argument_group('Miscellaneous Options')
     g_misc.add_argument('-q', '--quiet', action='store_true',

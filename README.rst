@@ -37,10 +37,10 @@
     $ instaloader profile [profile ...]
 
 **Camoufox branch.** Install from this checkout; the upstream PyPI package does not
-contain this backend. The original CLI, API, session files and archive formats are
-retained. Instagram and media requests use Camoufox Firefox, not a Python HTTP
-client. This is a transport change, not a guarantee against account restrictions.
-See ``docs/installation.rst`` for prerequisites and offline testing.
+contain this backend. CLI downloads and Python models read the pages displayed
+by Camoufox Firefox. They do not replay upstream GraphQL or mobile API requests.
+Session files and archive formats are retained; UI visibility determines which
+items can be discovered. See ``docs/installation.rst`` for limits and offline tests.
 
 **Instaloader**
 

@@ -108,38 +108,7 @@ class NodeIterator(Iterator[T]):
         self._is_first = is_first
 
     def _query(self, after: Optional[str] = None) -> Dict:
-        if self._doc_id is not None:
-            return self._query_doc_id(self._doc_id, after)
-        else:
-            assert self._query_hash is not None
-            return self._query_query_hash(self._query_hash, after)
-
-    def _query_doc_id(self, doc_id: str, after: Optional[str] = None) -> Dict:
-        pagination_variables: Dict[str, Any] = {}
-        if after is not None:
-            pagination_variables['after'] = after
-            pagination_variables['before'] = None
-            pagination_variables['first'] = NodeIterator._graphql_page_length
-            pagination_variables['last'] = None
-        data = self._edge_extractor(
-            self._context.doc_id_graphql_query(
-                doc_id, {**self._query_variables, **pagination_variables}, self._query_referer, self._web_api
-            )
-        )
-        self._best_before = datetime.now() + NodeIterator._shelf_life
-        return data
-
-    def _query_query_hash(self, query_hash: str, after: Optional[str] = None) -> Dict:
-        pagination_variables: Dict[str, Any] = {'first': NodeIterator._graphql_page_length}
-        if after is not None:
-            pagination_variables['after'] = after
-        data = self._edge_extractor(
-            self._context.graphql_query(
-                query_hash, {**self._query_variables, **pagination_variables}, self._query_referer
-            )
-        )
-        self._best_before = datetime.now() + NodeIterator._shelf_life
-        return data
+        raise InvalidArgumentException('Browser iterators require a page snapshot; raw pagination is not supported.')
 
     def __iter__(self):
         return self

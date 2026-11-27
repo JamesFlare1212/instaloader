@@ -12,17 +12,17 @@ from datetime import datetime, timezone
 from functools import wraps
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Callable, Dict, IO, Iterator, List, Optional, Set, Union, cast
+from typing import Any, Callable, IO, Iterator, List, Optional, Set, Union, cast
 from urllib.parse import urlparse
 
 import requests
 import urllib3  # type: ignore
 
+from . import browserpages
 from .exceptions import *
 from .instaloadercontext import InstaloaderContext, RateController
 from .lateststamps import LatestStamps
 from .nodeiterator import NodeIterator, resumable_iteration
-from .sectioniterator import SectionIterator
 from .structures import (Hashtag, Highlight, JsonExportable, Post, PostLocation, Profile, Story, StoryItem,
                          load_structure_from_file, save_structure_to_file, PostSidecarNode, TitlePic)
 
@@ -806,31 +806,14 @@ class Instaloader:
 
     @_requires_login
     def get_stories(self, userids: Optional[List[int]] = None) -> Iterator[Story]:
-        """Get available stories from followees or all stories of users whose ID are given.
-        Does not mark stories as seen.
-        To use this, one needs to be logged in
-
-        :param userids: List of user IDs to be processed in terms of downloading their stories, or None.
-        :raises LoginRequiredException: If called without being logged in.
-        """
-
         if not userids:
-            data = self.context.graphql_query("d15efd8c0c5b23f0ef71f18bf363c704",
-                                              {"only_stories": True})["data"]["user"]
-            if data is None:
-                raise BadResponseException('Bad stories reel JSON.')
-            userids = list(edge["node"]["id"] for edge in data["feed_reels_tray"]["edge_reels_tray_to_reel"]["edges"])
-
-        def _userid_chunks():
-            assert userids is not None
-            userids_per_query = 50
-            for i in range(0, len(userids), userids_per_query):
-                yield userids[i:i + userids_per_query]
-
-        for userid_chunk in _userid_chunks():
-            stories = self.context.graphql_query("303a4ae99711322310f25250d988f3b7",
-                                                 {"reel_ids": userid_chunk, "precomposed_overlay": False})["data"]
-            yield from (Story(self.context, media) for media in stories['reels_media'])
+            view = self.context.browser_page('/')
+            names = {m[1] for link in view.links if (m := re.fullmatch(rf'/stories/({browserpages.NAME})/', link))}
+            profiles = [Profile.from_username(self.context, name) for name in sorted(names) if name != 'highlights']
+        else:
+            profiles = [Profile.from_id(self.context, uid) for uid in userids]
+        for profile in profiles:
+            yield Story(self.context, browserpages.story_group(self.context, profile))
 
     @_requires_login
     def download_stories(self,
@@ -860,6 +843,9 @@ class Instaloader:
             self.context.log("Retrieving all visible stories...")
             profile_count = None
         else:
+            for profile in userids:
+                if isinstance(profile, Profile):
+                    self.context.profile_id_cache[profile.userid] = profile
             userids = [p if isinstance(p, int) else p.userid for p in userids]
             profile_count = len(userids)
 
@@ -937,24 +923,13 @@ class Instaloader:
 
     @_requires_login
     def get_highlights(self, user: Union[int, Profile]) -> Iterator[Highlight]:
-        """Get all highlights from a user.
-        To use this, one needs to be logged in.
-
-        .. versionadded:: 4.1
-
-        :param user: ID or Profile of the user whose highlights should get fetched.
-        :raises LoginRequiredException: If called without being logged in.
-        """
-
-        userid = user if isinstance(user, int) else user.userid
-        data = self.context.graphql_query("7c16654f22c819fb63d1183034a5162f",
-                                          {"user_id": userid, "include_chaining": False, "include_reel": False,
-                                           "include_suggested_users": False, "include_logged_out_extras": False,
-                                           "include_highlight_reels": True})["data"]["user"]['edge_highlight_reels']
-        if data is None:
-            raise BadResponseException('Bad highlights reel JSON.')
-        yield from (Highlight(self.context, edge['node'], user if isinstance(user, Profile) else None)
-                    for edge in data['edges'])
+        profile = user if isinstance(user, Profile) else Profile.from_id(self.context, user)
+        profile._obtain_metadata()  # pylint:disable=protected-access
+        for link in profile._browser_links:  # pylint:disable=protected-access
+            match = re.fullmatch(r'/stories/highlights/([0-9]+)/?', link)
+            if match:
+                group = browserpages.story_group(self.context, profile, match[1])
+                yield Highlight(self.context, group, profile)
 
     @_requires_login
     def download_highlights(self,
@@ -997,7 +972,8 @@ class Instaloader:
                     hl_number, hl_size, user_highlight.title, name, w=len(str(hl_size))
                 )
             )
-            self.download_highlight_cover(user_highlight, highlight_target)
+            with self.context.error_catcher('Download highlight cover'):
+                self.download_highlight_cover(user_highlight, highlight_target)
             totalcount = user_highlight.itemcount
             count = 1
             for item in user_highlight.get_items():
@@ -1108,22 +1084,7 @@ class Instaloader:
 
     @_requires_login
     def get_feed_posts(self) -> Iterator[Post]:
-        """Get Posts of the user's feed.
-
-        :return: Iterator over Posts of the user's feed.
-        :raises LoginRequiredException: If called without being logged in.
-        """
-
-        params: Dict[str, Any] = {}
-        while True:
-            data = self.context.get_json("api/v1/feed/timeline/", params=params)
-            for item in data.get("feed_items", []):
-                media = item.get("media_or_ad")
-                if media and media.get("code") and media.get("ad_id") is None:
-                    yield Post.from_iphone_struct(self.context, media)
-            if not (data.get("more_available") and data.get("next_max_id")):
-                break
-            params = {"max_id": data["next_max_id"]}
+        yield from browserpages.grid(self.context, '/')
 
     @_requires_login
     def download_feed_posts(self, max_count: Optional[int] = None, fast_update: bool = False,
@@ -1165,22 +1126,8 @@ class Instaloader:
 
     @_requires_login
     def get_location_posts(self, location: str) -> Iterator[Post]:
-        """Get Posts which are listed by Instagram for a given Location.
-
-        :return:  Iterator over Posts of a location's posts
-        :raises LoginRequiredException: If called without being logged in.
-
-        .. versionadded:: 4.2
-
-        .. versionchanged:: 4.2.9
-           Require being logged in (as required by Instagram)
-        """
-        yield from SectionIterator(
-            self.context,
-            lambda d: d["native_location_data"]["recent"],
-            lambda m: Post.from_iphone_struct(self.context, m),
-            f"explore/locations/{location}/",
-        )
+        path = '/explore/locations/' + browserpages.segment(location, '[0-9]+') + '/'
+        yield from browserpages.grid(self.context, path)
 
     @_requires_login
     def download_location(self, location: str,
@@ -1211,19 +1158,7 @@ class Instaloader:
 
     @_requires_login
     def get_explore_posts(self) -> NodeIterator[Post]:
-        """Get Posts which are worthy of exploring suggested by Instagram.
-
-        :return: Iterator over Posts of the user's suggested posts.
-        :rtype: NodeIterator[Post]
-        :raises LoginRequiredException: If called without being logged in.
-        """
-        return NodeIterator(
-            self.context,
-            'df0dcc250c2b18d9fd27c5581ef33c7c',
-            lambda d: d['data']['user']['edge_web_discover_media'],
-            lambda n: Post(self.context, n),
-            query_referer='https://www.instagram.com/explore/',
-        )
+        return browserpages.grid(self.context, '/explore/')
 
     def get_hashtag_posts(self, hashtag: str) -> Iterator[Post]:
         """Get Posts associated with a #hashtag.
@@ -1452,7 +1387,7 @@ class Instaloader:
                           stories: bool = False,
                           fast_update: bool = False,
                           post_filter: Optional[Callable[[Post], bool]] = None,
-                          storyitem_filter: Optional[Callable[[Post], bool]] = None,
+                          storyitem_filter: Optional[Callable[[StoryItem], bool]] = None,
                           raise_errors: bool = False,
                           latest_stamps: Optional[LatestStamps] = None,
                           max_count: Optional[int] = None,
@@ -1516,15 +1451,6 @@ class Instaloader:
                                                  '{0}_{1}'.format(profile_name, profile.userid))
                     self.save_metadata_json(json_filename, profile)
 
-                # Catch some errors
-                if tagged or igtv or highlights or posts:
-                    if (not self.context.is_logged_in and
-                            profile.is_private):
-                        raise LoginRequiredException("Login required.")
-                    if (self.context.username != profile.username and
-                            profile.is_private and
-                            not profile.followed_by_viewer):
-                        raise PrivateProfileNotFollowedException("Private but not followed.")
 
                 # Download tagged, if requested
                 if tagged:
@@ -1578,72 +1504,13 @@ class Instaloader:
                          download_tagged: bool = False, download_tagged_only: bool = False,
                          post_filter: Optional[Callable[[Post], bool]] = None,
                          storyitem_filter: Optional[Callable[[StoryItem], bool]] = None) -> None:
-        """Download one profile
-
-        .. deprecated:: 4.1
-           Use :meth:`Instaloader.download_profiles`.
-        """
-
-        # Get profile main page json
-        # check if profile does exist or name has changed since last download
-        # and update name and json data if necessary
-        if isinstance(profile_name, str):
-            profile = self.check_profile_id(profile_name.lower())
-        else:
-            profile = profile_name
-
-        profile_name = profile.username
-
-        # Save metadata as JSON if desired.
-        if self.save_metadata is not False:
-            json_filename = '{0}/{1}_{2}'.format(self.dirname_pattern.format(profile=profile_name, target=profile_name),
-                                                 profile_name, profile.userid)
-            self.save_metadata_json(json_filename, profile)
-
-        if self.context.is_logged_in and profile.has_blocked_viewer and not profile.is_private:
-            # raising ProfileNotExistsException invokes "trying again anonymously" logic
-            raise ProfileNotExistsException("Profile {} has blocked you".format(profile_name))
-
-        # Download profile picture
-        if profile_pic or profile_pic_only:
-            with self.context.error_catcher('Download profile picture of {}'.format(profile_name)):
-                self.download_profilepic(profile)
-        if profile_pic_only:
-            return
-
-        # Catch some errors
-        if profile.is_private:
-            if not self.context.is_logged_in:
-                raise LoginRequiredException("profile %s requires login" % profile_name)
-            if not profile.followed_by_viewer and \
-                    self.context.username != profile.username:
-                raise PrivateProfileNotFollowedException("Profile %s: private but not followed." % profile_name)
-        else:
-            if self.context.is_logged_in and not (download_stories or download_stories_only):
-                self.context.log("profile %s could also be downloaded anonymously." % profile_name)
-
-        # Download stories, if requested
-        if download_stories or download_stories_only:
-            if profile.has_viewable_story:
-                with self.context.error_catcher("Download stories of {}".format(profile_name)):
-                    self.download_stories(userids=[profile.userid], filename_target=profile_name,
-                                          fast_update=fast_update, storyitem_filter=storyitem_filter)
-            else:
-                self.context.log("{} does not have any stories.".format(profile_name))
-        if download_stories_only:
-            return
-
-        # Download tagged, if requested
-        if download_tagged or download_tagged_only:
-            with self.context.error_catcher('Download tagged of {}'.format(profile_name)):
-                self.download_tagged(profile, fast_update=fast_update, post_filter=post_filter)
-        if download_tagged_only:
-            return
-
-        # Iterate over pictures and download them
-        self.context.log("Retrieving posts from profile {}.".format(profile_name))
-        self.posts_download_loop(profile.get_posts(), profile_name, fast_update, post_filter,
-                                 total_count=profile.mediacount, owner_profile=profile)
+        profile = self.check_profile_id(profile_name) if isinstance(profile_name, str) else profile_name
+        self.download_profiles({profile}, profile_pic=profile_pic or profile_pic_only,
+                               posts=not (profile_pic_only or download_tagged_only or download_stories_only),
+                               stories=not profile_pic_only and (download_stories or download_stories_only),
+                               tagged=(not (profile_pic_only or download_stories_only) and
+                                       (download_tagged or download_tagged_only)),
+                               fast_update=fast_update, post_filter=post_filter, storyitem_filter=storyitem_filter)
 
     def interactive_login(self, username: str) -> None:
         """Logs in and internally stores session, asking user for password interactively.

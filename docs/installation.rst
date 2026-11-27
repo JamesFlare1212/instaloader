@@ -20,15 +20,17 @@ not used by the package and its Firefox profile is not automatically imported.
 The CLI and Python API use the same Camoufox transport. To show its Firefox
 window during requests, set ``INSTALOADER_CAMOUFOX_HEADED=1`` before starting
 Instaloader (in PowerShell: ``$env:INSTALOADER_CAMOUFOX_HEADED = "1"``).
-This changes window visibility only; it does not log you in, open the site UI
-or change which endpoints are requested. Unset the variable to run headless.
+This changes window visibility only. Both modes navigate the normal site UI.
+Unset the variable to run headless.
 
-Existing Instaloader session files, filenames, metadata and resume files keep
-their original formats.
+Existing session files, media filenames and JSON/XZ containers keep their
+formats. New iterators freeze lists of observed page links, not server-side
+cursors. Do not resume an old API cursor as a browser snapshot.
 Use a context manager or call ``close()`` when finished with a loader. Cookies
 are scoped to each logical session; anonymous media requests never borrow the
-login session. Firefox performs the HTTP exchange; Requests prepares requests,
-handles redirects and provides the existing response API. Streamed downloads
+login session. Camoufox reads links, embedded page data, and responses to
+requests made by the page itself. Requests provides the cookie jar and media
+response interface, not an Instagram API client. Streamed downloads
 are spooled to a temporary file above 1 MiB before being handed to the caller.
 Trust roots are managed by Firefox; ``requests``-style certificate paths and
 client-certificate overrides are not supported.
@@ -38,8 +40,18 @@ signed-in username from the page. It returns ``None`` if the username cannot be
 confirmed; it does not retry with the legacy GraphQL login check. This verifies
 account identity, not access to other endpoints.
 
-Instagram permissions, the rate controller and abort conditions still apply. A different transport does not guarantee safe login,
-access to any particular endpoint, or protection against account restrictions.
+The reader never sends hand-built GraphQL queries or calls the mobile API.
+The corresponding low-level API methods reject calls. A redirect away from a
+requested tab is not evidence of an empty collection. Login or verification
+pages and access restrictions stop the run; there is no anonymous retry.
+Opening the Stories viewer **may mark a story as seen**.
+
+Only content the current browser session can observe is supported. Grids are
+scrolled to a stable bottom, which is not a guarantee of historical completeness.
+Comments and replies, search and social lists are limited to what the page
+exposes. Numeric profile IDs can only be resolved after observing their username;
+a story ID alone is not a viewer URL. Segmented video is not assembled. UI
+changes and account restrictions can make an otherwise valid target unavailable.
 Do not use live accounts for regression testing. After the browser is installed,
 run the loopback transport and archive tests with::
 

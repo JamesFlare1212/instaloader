@@ -1,4 +1,3 @@
-import gzip
 import json
 import tempfile
 import threading
@@ -6,107 +5,113 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 import requests
 
-from instaloader import (AbortDownloadException, Instaloader, LoginRequiredException, NodeIterator, Post, Profile,
-                         TwoFactorAuthRequiredException, load_structure_from_file)
-from instaloader.camoufoxtransport import CamoufoxTransport, _cookies
+from instaloader import (AbortDownloadException, BadResponseException, Instaloader, InvalidArgumentException,
+                         Hashtag, Profile, TopSearchResults, TwoFactorAuthRequiredException)
+from instaloader.__main__ import _main
+from instaloader.camoufoxtransport import _cookies
 
 
 MEDIA = bytes(range(256)) * 8193
+USER = {'id': '7', 'pk': '7', 'username': 'demo', 'is_private': True, 'full_name': 'Demo'}
 
 
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def reply(self, data, mime='application/json', code=200, headers=()):
-        self.send_response(code)
-        for key, value in headers:
-            self.send_header(key, value)
+    def reply(self, data, mime='text/html', status=200, headers=()):
+        self.send_response(status)
         self.send_header('Content-Type', mime)
         self.send_header('Content-Length', str(len(data)))
+        for k, v in headers:
+            self.send_header(k, v)
         self.end_headers()
         if self.command != 'HEAD':
             self.wfile.write(data)
 
     def do_POST(self):
-        form = parse_qs(self.rfile.read(int(self.headers.get('Content-Length', 0))).decode())
-        if form.get('doc_id') == ['27937681195819736']:
-            self.reply(b'{"status":"ok","data":{"user":{"pk":"7","username":"demo"}}}')
-        elif form.get('doc_id') == ['7845543455542541']:
-            self.reply(b'{"status":"ok","data":{"xdt_api__v1__clips__user__connection_v2":{"edges":[{"node":{"media":{"code":"REEL"}}}],"page_info":{"has_next_page":false}}}}')
-        elif form.get('doc_id') == ['27128499623469141']:
-            item = {'code': 'REEL', 'taken_at': 1700000000, 'pk': '66', 'user': {'pk': '7', 'username': 'demo'},
-                    'media_type': 2, 'image_versions2': {'candidates': [{'url': 'https://cdn.test/asset.jpg'}]},
-                    'video_versions': [{'url': 'https://cdn.test/asset.mp4'}]}
-            self.reply(json.dumps({'status': 'ok', 'data': {'xdt_api__v1__media__shortcode__web_info': {'items': [item]}}}).encode())
-        elif self.path.endswith('/login/ajax/') and self.headers.get('X-CSRFToken') == 'fixture':
-            self.reply(b'{"two_factor_required":true,"two_factor_info":{"two_factor_identifier":"abc"}}')
-        elif self.path.endswith('/two_factor/') and form.get('verificationCode') == ['123']:
-            self.reply(b'{"status":"ok"}', headers=[('Set-Cookie', 'csrftoken=next; Path=/'),
-                                                  ('Set-Cookie', 'sessionid=abc; Path=/; HttpOnly')])
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        if self.path == '/form-login':
+            self.reply(b'', status=303, headers=[('Location', '/accounts/login/two_factor/')])
+        elif self.path == '/form-code':
+            self.reply(b'', status=303, headers=[('Location', '/welcome/'), ('Set-Cookie', 'sessionid=fixture; Path=/')])
         else:
-            self.reply(json.dumps({'form': form, 'cookie': self.headers.get('Cookie')}).encode())
+            self.reply(b'', status=404)
 
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path == '/':
-            self.reply(b'<html></html>', 'text/html', headers=[('Set-Cookie', 'csrftoken=fixture; Path=/')])
-        elif path == '/accounts/edit/':
-            cookie = self.headers.get('Cookie', '')
-            if 'sessionid=expired' in cookie:
-                self.reply(b'', code=302, headers=[('Location', '/accounts/login/')])
-            elif 'sessionid=denied' in cookie:
-                self.reply(b'Forbidden', code=403)
-            elif 'sessionid=ambiguous' in cookie:
-                self.reply(b'<main><input name=username value=alice></main><nav><a href=/bob/>Profile</a></nav>',
-                           'text/html')
-            else:
-                self.reply(b'<main><a href=/someone_else/>Profile</a></main>'
-                           b'<nav><a aria-label="Profile" href="/actual.user_1/">Me</a></nav>', 'text/html')
+        cookie = self.headers.get('Cookie', '')
+        self.server.seen.append((path, cookie))
+        origin = f'http://127.0.0.1:{self.server.server_port}'
+        image = {'image_versions2': {'candidates': [{'url': origin + '/asset.jpg'}]}}
+        video = {**image, 'media_type': 2, 'video_versions': [{'url': origin + '/asset.mp4'}]}
+        item = {**video, 'pk': '23', 'taken_at': 1700000000, 'user': USER}
+        post = {**image, 'code': 'POST', 'pk': '33', 'taken_at': 1700000000, 'user': USER,
+                'media_type': 8, 'carousel_media_count': 2, 'carousel_media': [image, video],
+                'caption': {'text': 'example'}}
+        group = {'id': '7', 'user': USER, 'items': [item]}
+        records = []
+        html = ''
+        if path == '/accounts/edit/':
+            if 'sessionid=fixture' not in cookie:
+                self.reply(b'', status=302, headers=[('Location', '/accounts/login/')]); return
+            self.reply(b'<nav><a href="/fixture/">Profile</a></nav><main></main>'); return
         elif path == '/accounts/login/':
-            self.reply(b'<main><input name=username value=remembered></main>', 'text/html')
+            html = '<form action="/form-login" method="post"><input name="username"><input name="password" type="password"><button>Log in</button></form>'
+        elif path == '/accounts/login/two_factor/':
+            html = '<form action="/form-code" method="post"><input autocomplete="one-time-code" name="verificationCode"><button>Confirm</button></form>'
+        elif path in ('/challenge/', '/welcome/'):
+            html = 'Fixture'
+        elif path == '/blocked/':
+            self.reply(b'', status=302, headers=[('Location', '/challenge/')]); return
+        elif path == '/denied/':
+            self.reply(b'', status=429); return
         elif path in ('/asset.jpg', '/asset.mp4'):
-            self.reply(MEDIA, 'video/mp4' if path.endswith('mp4') else 'image/jpeg')
-        elif path == '/graphql/query':
-            query = parse_qs(urlsplit(self.path).query)
-            second = json.loads(query['variables'][0]).get('after') == 'cursor'
-            page = {'edges': [{'node': {'id': 2 if second else 1}}],
-                    'page_info': {'has_next_page': not second, 'end_cursor': None if second else 'cursor'}}
-            data = page
-            if 'highlight_reel_ids' in json.loads(query['variables'][0]) or 'reel_ids' in json.loads(query['variables'][0]):
-                data = {'reels_media': [{'user': {'id': '7', 'username': 'demo'}, 'items': [
-                    {'id': '11', 'taken_at_timestamp': 1700000000, '__typename': 'GraphStoryImage', 'is_video': False,
-                     'display_resources': [{'src': 'https://cdn.test/asset.jpg'}]}]}]}
-            elif 'include_highlight_reels' in json.loads(query['variables'][0]):
-                data = {'user': {'edge_highlight_reels': {'edges': [{'node': {
-                    'id': '88', 'owner': {'id': '7', 'username': 'demo'}, 'title': 'Demo',
-                    'cover_media': {'thumbnail_src': 'https://cdn.test/asset.jpg'}}}]}}}
-            self.reply(json.dumps({'status': 'ok', 'data': data}).encode())
-        elif path == '/mobile':
-            self.reply(b'{"status":"ok"}', headers=[('ig-set-x-mid', 'fixture-mid')])
-        elif path == '/redirect':
-            self.reply(b'', code=302, headers=[('Location', '/echo')])
-        elif path == '/login-redirect':
-            self.reply(b'', code=302, headers=[('Location', 'https://www.instagram.com/accounts/login/')])
-        elif path == '/denied':
-            self.reply(b'{"message":"feedback_required"}', code=400)
+            self.reply(MEDIA, 'image/jpeg' if path.endswith('jpg') else 'video/mp4'); return
+        elif path == '/demo/':
+            records = [USER]
+            html = ('<header><img alt="demo\'s profile picture" src="/asset.jpg"></header>'
+                    '<a href="/p/POST/">Post</a><a href="/stories/highlights/42/">Fixture</a>')
+        elif path == '/demo/followers/':
+            html = '<a href="/unrelated/">Recommendation</a><div role="dialog"><a href="/demo/">Demo</a></div>'
+        elif path.startswith('/explore/search/keyword/'):
+            records = [{'users': [{'user': USER}], 'hashtags': [], 'places': []}]
+        elif path in ('/explore/tags/demo/', '/explore/locations/7/', '/fixture/saved/all-posts/', '/demo/tagged/', '/'):
+            records = [{'name': 'demo', 'media_count': 1}]
+            html = '<a href="/p/POST/">Post</a>'
+        elif path == '/demo/reels/':
+            html = '<a href="/reel/REEL/">Reel</a>'
+        elif path == '/demo/channel/':
+            self.reply(b'', status=302, headers=[('Location', '/demo/')]); return
+        elif path == '/p/POST/':
+            html = '<script>fetch("/site-provided-post-data").then(r=>r.json())</script>'
+        elif path == '/site-provided-post-data':
+            self.reply(json.dumps([post, dict(post, code='OTHER', user={'username': 'other'})]).encode(), 'application/json'); return
+        elif path == '/reel/REEL/':
+            records = [{**item, 'code': 'REEL'}]
+        elif path == '/stories/demo/':
+            records = [group]
+        elif path == '/stories/highlights/42/':
+            records = [dict(group, id='highlight:42', title='Trip', cover_media={'full_image_version': {'url': origin+'/asset.jpg'}})]
+        elif path == '/incomplete/':
+            records = [dict(post, carousel_media_count=3)]
         else:
-            data = json.dumps({'cookie': self.headers.get('Cookie'), 'query': parse_qs(urlsplit(self.path).query)}).encode()
-            self.reply(gzip.compress(data), headers=[('Content-Encoding', 'gzip')])
+            self.reply(b'', status=404); return
+        self.reply(('<main>' + html + '</main><script type="application/json">' + json.dumps(records) + '</script>').encode())
 
     do_HEAD = do_GET
 
 
-class BrowserTransportTest(unittest.TestCase):
+class BrowserPagesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
-        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.origin = f'http://127.0.0.1:{cls.server.server_port}'
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
     @classmethod
     def tearDownClass(cls):
@@ -114,112 +119,84 @@ class BrowserTransportTest(unittest.TestCase):
         cls.server.server_close()
 
     def setUp(self):
-        self.loader = Instaloader(quiet=True, sleep=False, max_connection_attempts=1, request_timeout=15,
-                                  iphone_support=False, filename_pattern='{shortcode}', dirname_pattern='{target}')
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.loader = Instaloader(quiet=True, sleep=False, max_connection_attempts=1, request_timeout=10,
+                                  filename_pattern='{shortcode}', dirname_pattern=str(self.root / '{target}'))
         self.addCleanup(self.loader.close)
         self.ctx = self.loader.context
-        real_send = CamoufoxTransport.send
+        self.ctx.load_session('fixture', {})
+        self.server.seen = []
+        cookie = requests.cookies.create_cookie('sessionid', 'fixture', domain='127.0.0.1')
+        cookie.domain_specified = False
+        self.ctx._session.cookies.set_cookie(cookie)
+        for p in (patch('instaloader.browserpages.SITE', self.origin),
+                  patch('instaloader.camoufoxtransport._PROFILE_EDITOR', self.origin+'/accounts/edit/'),
+                  patch('instaloader.camoufoxtransport._media_url', lambda url: url.startswith(self.origin+'/asset.')),
+                  patch.object(requests.adapters.HTTPAdapter, 'send', side_effect=AssertionError('Python network'))):
+            p.start(); self.addCleanup(p.stop)
 
-        def loopback(adapter, request, **kwargs):
-            u = urlsplit(request.url)
-            request.url = self.origin + u.path + ('?' + u.query if u.query else '')
-            request.headers.pop('Host', None)
-            kwargs['proxies'] = {}
-            return real_send(adapter, request, **kwargs)
+    def test_original_archive_from_pages(self):
+        rc = _main(self.loader, ['demo'], download_stories=True, download_highlights=True, download_reels=True,
+                   sessionfile=str(self.root / 'session'))
+        self.assertEqual(rc.value, 0)
+        self.assertEqual(self.ctx.error_log, [])
+        out = self.root / 'demo'
+        for filename in ('POST_1.jpg', 'POST_2.jpg', 'POST_2.mp4', 'REEL.jpg', 'REEL.mp4', 'X.jpg', 'X.mp4',
+                         'Trip/X.jpg', 'Trip/X.mp4'):
+            self.assertEqual((out / filename).read_bytes(), MEDIA, filename)
+        self.assertTrue((out/'POST.json.xz').is_file())
+        self.assertEqual((out/'POST.txt').read_text().strip(), 'example')
+        self.assertTrue(list((out/'Trip').glob('*cover*.jpg')))
+        self.assertFalse(any('graphql' in p or '/api/' in p for p,_ in self.server.seen))
+        self.assertTrue(all('sessionid=fixture' in c for p,c in self.server.seen if p.startswith('/stories/')))
+        self.assertTrue(any(p == '/asset.mp4' and not c for p, c in self.server.seen))
+        self.assertEqual(self.loader.save_session()['sessionid'], 'fixture')
 
-        transport = patch.object(CamoufoxTransport, 'send', loopback)
-        transport.start()
-        self.addCleanup(transport.stop)
-        fallback = patch.object(requests.adapters.HTTPAdapter, 'send', side_effect=AssertionError('non-browser network'))
-        fallback.start()
-        self.addCleanup(fallback.stop)
-
-    def test_requests_and_original_error_policy(self):
-        self.assertEqual(self.ctx.get_json('echo', {'q': '+ test'})['query'], {'q': ['+ test']})
-        with requests.Session() as supplied:
-            self.assertEqual(self.ctx.get_json('echo', {'q': 'post'}, use_post=True, session=supplied)['form'], {'q': ['post']})
-        with self.assertRaises(LoginRequiredException):
-            self.ctx.get_json('login-redirect', {})
+    def test_login_and_access_gates(self):
+        self.assertEqual(self.loader.test_login(), 'fixture')
         with self.assertRaises(AbortDownloadException):
-            self.ctx.get_json('denied', {})
-        with self.ctx.get_anonymous_session() as session:
-            r = session.get(self.origin + '/redirect')
-            self.assertEqual(r.status_code, 200)
-            self.assertEqual([h.status_code for h in r.history], [302])
-        self.assertEqual(self.ctx.head(self.origin + '/asset.jpg').headers['Content-Length'], str(len(MEDIA)))
-
-    def test_login_2fa_cookies_and_anonymous_copy(self):
-        with self.assertRaises(TwoFactorAuthRequiredException):
-            self.loader.login('fixture-user', 'fixture-password')
-        self.loader.two_factor_login('123')
-        self.assertEqual(self.loader.save_session()['sessionid'], 'abc')
-        self.assertIn('sessionid=abc', self.ctx.get_json('echo', {})['cookie'])
+            self.ctx.browser_page('/blocked/')
+        with self.assertRaises(AbortDownloadException):
+            self.ctx.browser_page('/denied/')
+        with self.assertRaises(BadResponseException):
+            self.ctx.browser_page('/demo/channel/')
         with self.ctx.anonymous_copy():
-            self.assertFalse(self.ctx.get_json('echo', {})['cookie'])
-        self.assertIn('sessionid=abc', self.ctx.get_json('echo', {})['cookie'])
+            self.assertIsNone(self.loader.test_login())
+        with self.assertRaises(InvalidArgumentException):
+            self.ctx.graphql_query('unused', {})
 
-    def test_pagination_resume_and_mobile_response_headers(self):
-        def iterate():
-            return NodeIterator(self.ctx, 'fixture', lambda j: j['data'], lambda n: n['id'])
+    def test_incomplete_and_resume(self):
+        from instaloader import browserpages
+        with self.assertRaises(BadResponseException):
+            browserpages.post_data(self.ctx, '/incomplete/', 'POST', 'demo')
+        p = Profile.from_username(self.ctx, 'demo')
+        it = p.get_posts(); frozen = it.freeze()
+        resumed = p.get_posts(); resumed.thaw(frozen)
+        self.assertEqual(next(resumed).shortcode, 'POST')
+        self.assertEqual(list(resumed), [])
 
-        iterator = iterate()
-        self.assertEqual(next(iterator), 1)
-        frozen = iterator.freeze()
-        self.assertEqual(list(iterator), [2])
-        resumed = iterate()
-        resumed.thaw(frozen)
-        self.assertEqual(list(resumed), [1, 2])
-        self.assertEqual(self.ctx.get_iphone_json('mobile', {})['status'], 'ok')
-        self.assertEqual(self.ctx.iphone_headers['x-mid'], 'fixture-mid')
+    def test_secondary_page_collections(self):
+        users = TopSearchResults(self.ctx, 'demo').get_profiles()
+        self.assertEqual(next(users).username, 'demo')
+        p = Profile.from_username(self.ctx, 'demo')
+        self.assertEqual([u.username for u in p.get_followers()], ['demo'])
+        self.assertEqual([post.shortcode for post in p.get_tagged_posts()], ['POST'])
+        tag = Hashtag.from_name(self.ctx, 'demo')
+        self.assertEqual([post.shortcode for post in tag.get_posts_resumable()], ['POST'])
+        self.assertEqual([post.shortcode for post in self.loader.get_location_posts('7')], ['POST'])
+        self.assertEqual([post.shortcode for post in self.loader.get_feed_posts()], ['POST'])
 
-    def test_stories_highlights_and_reels(self):
-        self.ctx.load_session('demo', {'csrftoken': 'fixture'})
-        profile = Profile(self.ctx, {'id': '7', 'username': 'demo'})
-        with tempfile.TemporaryDirectory() as directory:
-            self.loader.dirname_pattern = str(Path(directory) / '{target}')
-            self.loader.download_stories([7], filename_target='stories')
-            self.loader.download_highlights(7, filename_target='highlights')
-            self.loader.download_reels(profile)
-            root = Path(directory)
-            for target in ('stories', 'highlights'):
-                self.assertEqual(len(list((root / target).glob('*.json.xz'))), 1)
-            self.assertEqual(len(list((root / 'highlights').glob('*.jpg'))), 2)
-            self.assertEqual((root / 'demo/REEL.mp4').read_bytes(), MEDIA)
-            self.assertEqual((root / 'demo/REEL.jpg').read_bytes(), MEDIA)
+    def test_browser_login_forms(self):
+        with self.assertRaises(TwoFactorAuthRequiredException):
+            self.loader.login('demo', 'fixture-only')
+        self.loader.two_factor_login('123456')
+        self.assertEqual(self.ctx.username, 'fixture')
+        self.assertEqual(self.loader.save_session()['sessionid'], 'fixture')
 
-    def test_login_reads_own_profile_control(self):
-        with (patch('instaloader.camoufoxtransport._PROFILE_EDITOR', self.origin + '/accounts/edit/'),
-              patch.object(self.ctx, 'graphql_query', side_effect=AssertionError('unexpected login query'))):
-            with patch.object(self.ctx._transport, '_get_browser', side_effect=AssertionError('anonymous navigation')):
-                self.assertIsNone(self.loader.test_login())
-            self.ctx.username = 'not_the_signed_in_user'
-            for cookie, expected in [('fixture', 'actual.user_1'), ('expired', None), ('denied', None), ('ambiguous', None)]:
-                with self.subTest(cookie=cookie):
-                    session_cookie = requests.cookies.create_cookie('sessionid', cookie, domain='127.0.0.1')
-                    session_cookie.domain_specified = False
-                    self.ctx._session.cookies.set_cookie(session_cookie)
-                    self.assertEqual(self.loader.test_login(), expected)
-
-    def test_legacy_session_domain_isolation(self):
-        self.ctx.load_session('fixture', {'sessionid': 'fixture-only', 'csrftoken': 'csrf'})
-        for host, authenticated in [('www.instagram.com', True), ('i.instagram.com', True),
-                                    ('cdn.test', False), ('instagram.com.example', False)]:
-            request = self.ctx._session.prepare_request(requests.Request('GET', 'https://' + host + '/'))
-            self.assertEqual(any(c['name'] == 'sessionid' for c in _cookies(request)), authenticated)
-
-    def test_original_sidecar_archive(self):
-        image = self.origin + '/asset.jpg'
-        post = Post(self.ctx, {'shortcode': 'ABC', 'id': '66', '__typename': 'GraphSidecar', 'is_video': False,
-                              'date': 1700000000, 'caption': 'example', 'display_url': image,
-                              'edge_sidecar_to_children': {'edges': [
-                                  {'node': {'is_video': False, 'display_url': image}},
-                                  {'node': {'is_video': True, 'display_url': image, 'video_url': self.origin + '/asset.mp4'}}]}})
-        with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory)
-            self.assertTrue(self.loader.download_post(post, target))
-            self.assertEqual({p.name for p in target.iterdir()}, {'ABC_1.jpg', 'ABC_2.jpg', 'ABC_2.mp4', 'ABC.json.xz', 'ABC.txt'})
-            for p in target.glob('ABC_*'):
-                self.assertEqual(p.read_bytes(), MEDIA)
-                self.assertEqual(int(p.stat().st_mtime), 1700000000)
-            self.assertEqual(load_structure_from_file(self.ctx, str(target / 'ABC.json.xz')).shortcode, 'ABC')
-            self.assertFalse(self.loader.download_post(post, target))
+    def test_legacy_session_isolation(self):
+        self.ctx.load_session('saved', {'sessionid':'fixture'})
+        for host, expected in [('www.instagram.com',True), ('instagram.com.example',False), ('cdn.test',False)]:
+            req = self.ctx._session.prepare_request(requests.Request('GET', 'https://'+host+'/'))
+            self.assertEqual(any(c['name']=='sessionid' for c in _cookies(req)), expected)
