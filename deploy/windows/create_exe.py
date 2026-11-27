@@ -1,5 +1,4 @@
 import hashlib
-import json
 import os
 import platform
 import re
@@ -46,17 +45,14 @@ with open('instaloader/__main__.py', 'r') as f:
 with open('__main__.py', 'w+') as f:
     f.writelines(lines)
 
-# packages bundled into the executable, whose licenses have to be shipped along with it
-with open('Pipfile.lock') as f:
-    locked_packages = json.load(f)['default']
-bundled_packages = ' '.join(list(locked_packages) + ['psutil', 'pyinstaller'])
 os.makedirs('dist/licenses', exist_ok=True)
 
 # install dependencies, invoke PyInstaller and collect licenses
 commands = ["pip install pipenv==2026.10.3",
             f"pipenv --python {sys.version_info.major}.{sys.version_info.minor} sync --dev",
+            "pipenv run python -m pip install .",
             "pipenv run pyinstaller --log-level=DEBUG instaloader.spec",
-            f"pipenv run pip-licenses --packages {bundled_packages} --with-license-file "
+            "pipenv run pip-licenses --with-license-file "
             "--with-notice-file --no-license-path --format=plain-vertical --output-file dist/licenses/third-party.txt"]
 
 for command in commands:

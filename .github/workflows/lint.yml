@@ -24,8 +24,15 @@ jobs:
         run: |
           python -m pip install pipenv==2026.10.3
           pipenv --python `python --version | grep -Eo '3\.[0-9]+'` sync --dev
+          pipenv run python -m pip install .
       - name: PyLint
         if: matrix.python-version != '3.10'
         run: pipenv --python `python --version | grep -Eo '3\.[0-9]+'` run pylint instaloader
       - name: MyPy
         run: pipenv --python `python --version | grep -Eo '3\.[0-9]+'` run mypy -m instaloader
+      - name: Camoufox loopback regression tests
+        if: matrix.python-version == '3.13'
+        run: |
+          pipenv run python -m playwright install-deps firefox
+          pipenv run python -m camoufox fetch
+          pipenv run python -m unittest discover -s test -v

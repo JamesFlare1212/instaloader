@@ -320,10 +320,12 @@ class Instaloader:
             fatal_status_codes=self.context.fatal_status_codes,
             iphone_support=self.context.iphone_support,
             sanitize_paths=self.sanitize_paths)
-        yield new_loader
-        self.context.error_log.extend(new_loader.context.error_log)
-        new_loader.context.error_log = []  # avoid double-printing of errors
-        new_loader.close()
+        try:
+            yield new_loader
+        finally:
+            self.context.error_log.extend(new_loader.context.error_log)
+            new_loader.context.error_log = []  # avoid double-printing of errors
+            new_loader.close()
 
     def close(self):
         """Close associated session objects and repeat error log."""

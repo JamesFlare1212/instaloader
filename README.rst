@@ -31,9 +31,16 @@
 
 ::
 
-    $ pip3 install instaloader
+    $ python -m pip install .
+    $ python -m camoufox fetch
 
     $ instaloader profile [profile ...]
+
+**Camoufox branch.** Install from this checkout; the upstream PyPI package does not
+contain this backend. The original CLI, API, session files and archive formats are
+retained. Instagram and media requests use Camoufox Firefox, not a Python HTTP
+client. This is a transport change, not a guarantee against account restrictions.
+See ``docs/installation.rst`` for prerequisites and offline testing.
 
 **Instaloader**
 

@@ -1,15 +1,17 @@
 # -*- mode: python -*-
 
+from PyInstaller.utils.hooks import collect_data_files, copy_metadata
+
 block_cipher = None
 
 
 a = Analysis(['__main__.py'],
              binaries=[],
-             datas=[],
+             datas=collect_data_files('camoufox') + collect_data_files('fpgen') + copy_metadata('camoufox', recursive=True),
              hiddenimports=[],
              hookspath=[],
              runtime_hooks=[],
-             excludes=['setuptools', 'pkg_resources', '_distutils_hack', 'packaging'],
+             excludes=[],
              win_no_prefer_redirects=False,
              win_private_assemblies=False,
              cipher=block_cipher)

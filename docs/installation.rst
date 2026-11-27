@@ -1,41 +1,36 @@
 .. _install:
 
-Install Instaloader
-===================
+Install Instaloader (Camoufox branch)
+=====================================
 
-.. highlight:: none
+Install from this checkout, on a platform supported by both Playwright and the
+Camoufox Firefox build. The upstream PyPI, AUR and standalone releases do not
+include this transport. In a Python virtual environment run::
 
-To **install Instaloader**,
+    python -m pip install .
+    python -m camoufox fetch
+    instaloader --version
 
-#. Ensure that you have `Python <https://www.python.org/>`__, at least
-   version 3.8, and `pip <https://pypi.python.org/pypi/pip>`__
-   installed.
+On Linux, install the system libraries required by Playwright Firefox (see
+``python -m playwright install-deps firefox``). The browser is a separate
+per-user installation. Install the optional ``browser_cookie3`` extra to use
+``--load-cookies``. The earlier experimental driver under ``research/`` is
+not used by the package and its Firefox profile is not automatically imported.
 
-#. Then, install Instaloader using::
+The CLI and Python API use the same Camoufox transport. Existing Instaloader
+session files, filenames, metadata and resume files keep their original formats.
+Use a context manager or call ``close()`` when finished with a loader. Cookies
+are scoped to each logical session; anonymous media requests never borrow the
+login session. Firefox performs the HTTP exchange; Requests prepares requests,
+handles redirects and provides the existing response API. Streamed downloads
+are spooled to a temporary file above 1 MiB before being handed to the caller.
+Trust roots are managed by Firefox; ``requests``-style certificate paths and
+client-certificate overrides are not supported.
 
-      pip3 install instaloader
+The same upstream Instagram endpoints, permissions, rate controller and abort
+conditions still apply. A different transport does not guarantee safe login,
+access to any particular endpoint, or protection against account restrictions.
+Do not use live accounts for regression testing. After the browser is installed,
+run the loopback transport and archive tests with::
 
-To **upgrade Instaloader** to its current version, do::
-
-   pip3 install --upgrade instaloader
-
-
-**Alternative methods** for installing Instaloader:
-
-- If you do not want to use pip, even though it is highly recommended,
-  and prefer to **install Instaloader manually**,
-  `Download the Source <https://github.com/instaloader/instaloader/releases/latest>`__,
-  extract the Zip or Tarball and run ``setup.py`` from there.
-
-- On **Arch Linux**, you may install Instaloader using the
-  `Instaloader AUR package <https://aur.archlinux.org/packages/instaloader/>`__.
-
-- On **Windows 10**, you may download the standalone executable from the
-  `current release page <https://github.com/instaloader/instaloader/releases/latest>`__.
-
-- On **Android**, you can use Instaloader with `Termux <https://play.google.com/store/apps/details?id=com.termux>`__
-  after typing ``pkg install python`` and ``pip3 install instaloader``.
-
-- To test the most current **pre-release** version of Instaloader::
-
-     pip3 install --pre instaloader
+    python -m unittest discover -s test -v

@@ -18,12 +18,16 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 import requests
 import requests.utils
 
+from .camoufoxtransport import CamoufoxTransport
 from .exceptions import *
 
 
 def copy_session(session: requests.Session, request_timeout: Optional[float] = None) -> requests.Session:
     """Duplicates a requests.Session."""
-    new = requests.Session()
+    adapter = session.get_adapter('https://')
+    if not isinstance(adapter, CamoufoxTransport):
+        raise TypeError('Expected an Instaloader Camoufox session')
+    new = adapter.session()
     new.cookies = requests.utils.cookiejar_from_dict(requests.utils.dict_from_cookiejar(session.cookies))
     new.headers = session.headers.copy()  # type: ignore
     # Override default timeout behavior.
@@ -101,6 +105,7 @@ class InstaloaderContext:
 
         self.user_agent = user_agent if user_agent is not None else default_user_agent()
         self.request_timeout = request_timeout
+        self._transport = CamoufoxTransport()
         self._session = self.get_anonymous_session()
         self.username: Optional[str] = None
         self.sleep = sleep
@@ -194,6 +199,7 @@ class InstaloaderContext:
             for err in self.error_log:
                 print(err, file=sys.stderr)
         self._session.close()
+        self._transport.shutdown()
 
     @contextmanager
     def error_catcher(self, extra_info: Optional[str] = None):
@@ -233,7 +239,7 @@ class InstaloaderContext:
 
     def get_anonymous_session(self) -> requests.Session:
         """Returns our default anonymous requests.Session object."""
-        session = requests.Session()
+        session = self._transport.session()
         session.cookies.update({'sessionid': '', 'mid': '', 'ig_pr': '1',
                                 'ig_vw': '1920', 'csrftoken': '',
                                 's_network': '', 'ds_user_id': ''})
@@ -253,7 +259,7 @@ class InstaloaderContext:
 
     def load_session(self, username, sessiondata):
         """Not meant to be used directly, use :meth:`Instaloader.load_session`."""
-        session = requests.Session()
+        session = self._transport.session()
         session.cookies = requests.utils.cookiejar_from_dict(sessiondata)
         session.headers.update(self._default_http_header())
         session.headers.update({'X-CSRFToken': session.cookies.get_dict()['csrftoken']})
@@ -297,7 +303,7 @@ class InstaloaderContext:
         import http.client
         # pylint:disable=protected-access
         http.client._MAXHEADERS = 200
-        session = requests.Session()
+        session = self._transport.session()
         session.cookies.update({'sessionid': '', 'mid': '', 'ig_pr': '1',
                                 'ig_vw': '1920', 'ig_cb': '1', 'csrftoken': '',
                                 's_network': '', 'ds_user_id': ''})
@@ -534,6 +540,8 @@ class InstaloaderContext:
            Removed the internal `_attempt` parameter; retries are no longer implemented by recursion.
         """
         sess = session or self._session
+        if not isinstance(sess.get_adapter(f'https://{host}/{path}'), CamoufoxTransport):
+            sess = self._transport.session(template=sess)
         rate_limit_key = self._rate_limit_key(path, params, host)
         url = 'https://{0}/{1}'.format(host, path)
 

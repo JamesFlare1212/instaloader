@@ -11,6 +11,8 @@ groups=()
 depends=(
   python
   python-requests
+  python-camoufox=0.5.9
+  python-playwright=1.62.0
 )
 makedepends=(
   python-build

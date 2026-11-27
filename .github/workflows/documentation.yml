@@ -21,6 +21,7 @@ jobs:
         run: |
           python -m pip install pipenv==2026.10.3
           pipenv --python `python --version | grep -Eo '3\.[0-9]+'` sync --dev
+          pipenv run python -m pip install .
       - name: "Build Documentation"
         run: pipenv --python `python --version | grep -Eo '3\.[0-9]+'` run make -C docs html SPHINXOPTS="-W -n"
       - name: "Deploy Documentation"
