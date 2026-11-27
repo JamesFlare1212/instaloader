@@ -55,6 +55,20 @@ class Fixture(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == '/':
             self.reply(b'<html></html>', 'text/html', headers=[('Set-Cookie', 'csrftoken=fixture; Path=/')])
+        elif path == '/accounts/edit/':
+            cookie = self.headers.get('Cookie', '')
+            if 'sessionid=expired' in cookie:
+                self.reply(b'', code=302, headers=[('Location', '/accounts/login/')])
+            elif 'sessionid=denied' in cookie:
+                self.reply(b'Forbidden', code=403)
+            elif 'sessionid=ambiguous' in cookie:
+                self.reply(b'<main><input name=username value=alice></main><nav><a href=/bob/>Profile</a></nav>',
+                           'text/html')
+            else:
+                self.reply(b'<main><a href=/someone_else/>Profile</a></main>'
+                           b'<nav><a aria-label="Profile" href="/actual.user_1/">Me</a></nav>', 'text/html')
+        elif path == '/accounts/login/':
+            self.reply(b'<main><input name=username value=remembered></main>', 'text/html')
         elif path in ('/asset.jpg', '/asset.mp4'):
             self.reply(MEDIA, 'video/mp4' if path.endswith('mp4') else 'image/jpeg')
         elif path == '/graphql/query':
@@ -172,6 +186,19 @@ class BrowserTransportTest(unittest.TestCase):
             self.assertEqual(len(list((root / 'highlights').glob('*.jpg'))), 2)
             self.assertEqual((root / 'demo/REEL.mp4').read_bytes(), MEDIA)
             self.assertEqual((root / 'demo/REEL.jpg').read_bytes(), MEDIA)
+
+    def test_login_reads_own_profile_control(self):
+        with (patch('instaloader.camoufoxtransport._PROFILE_EDITOR', self.origin + '/accounts/edit/'),
+              patch.object(self.ctx, 'graphql_query', side_effect=AssertionError('unexpected login query'))):
+            with patch.object(self.ctx._transport, '_get_browser', side_effect=AssertionError('anonymous navigation')):
+                self.assertIsNone(self.loader.test_login())
+            self.ctx.username = 'not_the_signed_in_user'
+            for cookie, expected in [('fixture', 'actual.user_1'), ('expired', None), ('denied', None), ('ambiguous', None)]:
+                with self.subTest(cookie=cookie):
+                    session_cookie = requests.cookies.create_cookie('sessionid', cookie, domain='127.0.0.1')
+                    session_cookie.domain_specified = False
+                    self.ctx._session.cookies.set_cookie(session_cookie)
+                    self.assertEqual(self.loader.test_login(), expected)
 
     def test_legacy_session_domain_isolation(self):
         self.ctx.load_session('fixture', {'sessionid': 'fixture-only', 'csrftoken': 'csrf'})

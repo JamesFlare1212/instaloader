@@ -279,10 +279,13 @@ class InstaloaderContext:
 
     def test_login(self) -> Optional[str]:
         """Not meant to be used directly, use :meth:`Instaloader.test_login`."""
+        if not any(c.name == 'sessionid' and c.value and not c.is_expired() for c in self._session.cookies):
+            return None
         try:
-            data = self.graphql_query("d6f4427fbe92d846298cf93df0b937d3", {})
-            return data["data"]["user"]["username"] if data["data"]["user"] is not None else None
-        except (AbortDownloadException, ConnectionException) as err:
+            self.do_sleep()
+            self._rate_controller.wait_before_query('other')
+            return self._transport.editor_username(self._session, self.request_timeout)
+        except (AbortDownloadException, ConnectionException, requests.RequestException) as err:
             self.error(f"Error when checking if logged in: {err}")
             return None
 

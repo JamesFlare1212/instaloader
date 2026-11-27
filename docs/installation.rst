@@ -33,8 +33,12 @@ are spooled to a temporary file above 1 MiB before being handed to the caller.
 Trust roots are managed by Firefox; ``requests``-style certificate paths and
 client-certificate overrides are not supported.
 
-The same upstream Instagram endpoints, permissions, rate controller and abort
-conditions still apply. A different transport does not guarantee safe login,
+``test_login()`` opens the profile editor with the current session and reads the
+signed-in username from the page. It returns ``None`` if the username cannot be
+confirmed; it does not retry with the legacy GraphQL login check. This verifies
+account identity, not access to other endpoints.
+
+Instagram permissions, the rate controller and abort conditions still apply. A different transport does not guarantee safe login,
 access to any particular endpoint, or protection against account restrictions.
 Do not use live accounts for regression testing. After the browser is installed,
 run the loopback transport and archive tests with::

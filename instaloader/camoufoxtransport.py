@@ -36,6 +36,29 @@ _READ = '''async reader => {
 }'''
 
 
+_PROFILE_EDITOR = 'https://www.instagram.com/accounts/edit/'
+_EDITOR_USERNAME = '''expected => {
+    const here = new URL(location.href), edit = new URL(expected);
+    if (here.origin !== edit.origin || here.pathname.replace(/\\/$/, '') !== edit.pathname.replace(/\\/$/, '') ||
+        document.querySelector('input[type=password]')) return {username: null};
+    const names = new Set();
+    const add = name => {
+        if (typeof name === 'string' && /^[A-Za-z0-9._]{1,30}$/.test(name)) names.add(name);
+    };
+    const fields = 'main input[name=username], [role=main] input[name=username], form[action="/accounts/edit/"] input[name=username]';
+    for (const field of document.querySelectorAll(fields)) add(field.value);
+    for (const a of document.querySelectorAll('a[href]')) {
+        if (a.closest('main, [role=main], article') || !a.getClientRects().length) continue;
+        if ((a.getAttribute('aria-label') || '').toLowerCase() !== 'profile' &&
+            a.textContent.trim().toLowerCase() !== 'profile' && !a.querySelector('[aria-label="Profile" i]')) continue;
+        const link = new URL(a.href), match = /^\\/([A-Za-z0-9._]{1,30})\\/?$/.exec(link.pathname);
+        if (link.origin === here.origin && match) add(match[1]);
+    }
+    if (names.size) return {username: names.size === 1 ? [...names][0] : null};
+    return false;
+}'''
+
+
 def _cookies(request):
     host = urlsplit(request.url).hostname or ''
     for cookie in getattr(request, '_cookies', None) or ():
@@ -51,7 +74,9 @@ def _cookies(request):
             domain = ('.' if cookie.domain_specified else '') + domain
         if not cookie.is_expired():
             yield {'name': cookie.name, 'value': cookie.value or '', 'domain': domain,
-                   'path': cookie.path or '/', 'secure': cookie.secure,
+                   'path': cookie.path or '/', 'secure': cookie.secure or domain == '.instagram.com',
+                   'httpOnly': (cookie.name == 'sessionid' or
+                                bool(cookie.domain and cookie.has_nonstandard_attr('HttpOnly'))),
                    'expires': cookie.expires if cookie.expires is not None else -1}
 
 
@@ -134,6 +159,38 @@ class CamoufoxTransport(BaseAdapter):
                 raise requests.ConnectionError('Cannot launch Camoufox. Install its system dependencies and run '
                                                '`python -m camoufox fetch`.') from err
         return self._browser
+
+    def editor_username(self, session, timeout):
+        request = session.prepare_request(requests.Request('GET', _PROFILE_EDITOR))
+        cookies = list(_cookies(request))
+        if not any(c['name'] == 'sessionid' and c['value'] for c in cookies):
+            return None
+        settings = session.merge_environment_settings(_PROFILE_EDITOR, {}, False, None, None)
+        if settings['cert'] or isinstance(settings['verify'], str):
+            raise requests.exceptions.SSLError('Use the Firefox trust store for custom certificates.')
+        if self._worker is None:
+            raise requests.ConnectionError('Camoufox transport has been closed')
+        proxy = select_proxy(_PROFILE_EDITOR, settings['proxies'])
+        try:
+            return self._worker.submit(self._read_editor, cookies, timeout, request.headers.get('User-Agent'),
+                                       settings['verify'], proxy).result()
+        except BrowserError as err:
+            raise requests.ConnectionError('Could not read the profile editor in Camoufox') from err
+
+    def _read_editor(self, cookies, timeout, user_agent, verify, proxy):
+        with closing(self._get_browser().new_context(user_agent=user_agent, ignore_https_errors=not verify,
+                                                      proxy=_proxy(proxy), service_workers='block')) as context:
+            context.add_cookies(cookies)
+            page = context.new_page()
+            millis = int(timeout * 1000) if timeout else 30000
+            response = page.goto(_PROFILE_EDITOR, wait_until='domcontentloaded', timeout=millis)
+            if not response or not response.ok:
+                return None
+            try:
+                result = page.wait_for_function(_EDITOR_USERNAME, arg=_PROFILE_EDITOR, timeout=min(millis, 10000))
+                return result.json_value()['username']
+            except BrowserTimeout:
+                return None
 
     def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
         if cert or isinstance(verify, str):
