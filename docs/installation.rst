@@ -17,8 +17,14 @@ per-user installation. Install the optional ``browser_cookie3`` extra to use
 ``--load-cookies``. The earlier experimental driver under ``research/`` is
 not used by the package and its Firefox profile is not automatically imported.
 
-The CLI and Python API use the same Camoufox transport. Existing Instaloader
-session files, filenames, metadata and resume files keep their original formats.
+The CLI and Python API use the same Camoufox transport. To show its Firefox
+window during requests, set ``INSTALOADER_CAMOUFOX_HEADED=1`` before starting
+Instaloader (in PowerShell: ``$env:INSTALOADER_CAMOUFOX_HEADED = "1"``).
+This changes window visibility only; it does not log you in, open the site UI
+or change which endpoints are requested. Unset the variable to run headless.
+
+Existing Instaloader session files, filenames, metadata and resume files keep
+their original formats.
 Use a context manager or call ``close()`` when finished with a loader. Cookies
 are scoped to each logical session; anonymous media requests never borrow the
 login session. Firefox performs the HTTP exchange; Requests prepares requests,

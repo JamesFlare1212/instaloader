@@ -126,7 +126,8 @@ class CamoufoxTransport(BaseAdapter):
                 binary = Path(launch_path()).resolve(strict=True)
                 pw = self._stack.enter_context(sync_playwright())
                 env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('CAMOU_CONFIG', 'CAMOU_PREFS'))}
-                self._browser = pw.firefox.launch(executable_path=binary, env=env, headless=True)
+                headless = env.get('INSTALOADER_CAMOUFOX_HEADED') != '1'
+                self._browser = pw.firefox.launch(executable_path=binary, env=env, headless=headless)
                 self._stack.callback(self._browser.close)
             except Exception as err:
                 self._stack.close()
