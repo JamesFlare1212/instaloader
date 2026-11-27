@@ -72,6 +72,20 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply(b'', status=429); return
         elif path in ('/asset.jpg', '/asset.mp4'):
             self.reply(MEDIA, 'image/jpeg' if path.endswith('jpg') else 'video/mp4'); return
+        elif path in ('/split/', '/prefixed/'):
+            name = path.strip('/')
+            records = [{'route': {'params': {'username': name}, 'rootView': {'props': {'id': '71'}}}}]
+            html = (f'<script src="/{name}/bundle.js"></script><script>fetch("/{name}/jsonp");'
+                    f'setTimeout(() => fetch("/{name}/profile-data"), 1600)</script>')
+        elif path.endswith(('/bundle.js', '/jsonp', '/profile-data')):
+            name, resource = path.strip('/').split('/')
+            uid = '71' if resource == 'profile-data' else '99'
+            data = json.dumps([{'data': {'user': {'username': name, 'pk': uid, 'full_name': 'Example'}}}]).encode()
+            if resource == 'jsonp':
+                data = b'callback(' + data + b');'
+            elif resource == 'profile-data' and name == 'prefixed':
+                data = b'for (;;);' + data
+            self.reply(data, 'text/javascript; charset=utf-8'); return
         elif path == '/demo/':
             records = [USER]
             html = ('<header><img alt="demo\'s profile picture" src="/asset.jpg"></header>'
@@ -153,6 +167,15 @@ class BrowserPagesTest(unittest.TestCase):
         self.assertTrue(all('sessionid=fixture' in c for p,c in self.server.seen if p.startswith('/stories/')))
         self.assertTrue(any(p == '/asset.mp4' and not c for p, c in self.server.seen))
         self.assertEqual(self.loader.save_session()['sessionid'], 'fixture')
+
+    def test_profile_from_javascript_labelled_data(self):
+        for name in ('split', 'prefixed'):
+            with self.subTest(name=name):
+                profile = Profile.from_username(self.ctx, name)
+                self.assertEqual((profile.username, profile.userid, profile.full_name), (name, 71, 'Example'))
+                paths = [path for path, _ in self.server.seen]
+                self.assertEqual(paths.count(f'/{name}/'), 1)
+                self.assertEqual(paths.count(f'/{name}/profile-data'), 1)
 
     def test_login_and_access_gates(self):
         self.assertEqual(self.loader.test_login(), 'fixture')

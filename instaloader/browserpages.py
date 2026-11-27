@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from urllib.parse import quote, urlsplit
 
@@ -103,9 +104,14 @@ def read_view(page, path, select, scroll, viewer, timeout, fatal_codes, panel):
             return
         if response.status in (401, 403, 429) or response.status in fatal_codes:
             blocked = True
-        if 'json' in response.headers.get('content-type', ''):
+        mime = response.headers.get('content-type', '').partition(';')[0].strip().lower()
+        json_mime = mime == 'application/json' or mime.endswith('+json')
+        js_data = (response.request.resource_type in ('xhr', 'fetch') and
+                   mime in ('text/javascript', 'application/javascript', 'application/x-javascript'))
+        if json_mime or js_data:
             try:
-                accept(response.json())
+                body = response.body().lstrip().removeprefix(b'for (;;);')
+                accept(json.loads(body))
             except (ValueError, BrowserError):
                 pass
 
@@ -143,6 +149,11 @@ def read_view(page, path, select, scroll, viewer, timeout, fatal_codes, panel):
                 accept(json.loads(raw))
             except ValueError:
                 continue
+        if not scroll and not view.records:
+            deadline = time.monotonic() + min(2.5, timeout / 1000)
+            while not view.records and time.monotonic() < deadline:
+                check()
+                page.wait_for_timeout(100)
     scope = panel_links(page, panel) if panel else None
     stable = 0
     for _ in range(150):
