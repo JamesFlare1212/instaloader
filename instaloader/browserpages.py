@@ -4,6 +4,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
+from typing import Optional
 from urllib.parse import quote, urlsplit
 
 from playwright.sync_api import Error as BrowserError
@@ -45,6 +46,7 @@ class View:
     records: list = field(default_factory=list)
     links: dict = field(default_factory=dict)
     avatar: str = ''
+    reels_tab: Optional[bool] = None
 
     def post_links(self, username=None, reels=False):
         result = {}
@@ -191,6 +193,15 @@ def read_view(page, path, select, scroll, viewer, timeout, fatal_codes, panel):
     else:
         raise BadResponseException('Browser grid did not settle; refusing to report a complete listing.')
     if re.fullmatch(rf'/{NAME}/', path):
+        tablists = page.get_by_role('tablist').evaluate_all('''lists => lists
+            .filter(l => l.getClientRects().length && !l.closest('[aria-busy=true]'))
+            .map(l => [...l.querySelectorAll('a[href]')].filter(a => a.getClientRects().length &&
+                a.origin === location.origin).map(a => a.pathname.replace(/\\/+$/, '').toLowerCase()))''')
+        base = path.rstrip('/').lower()
+        siblings = {base + suffix for suffix in ('/reels', '/tagged', '/reposts')}
+        states = {base + '/reels' in links for links in tablists if base in links and siblings.intersection(links)}
+        if len(states) == 1:
+            view.reels_tab = states.pop()
         alt = re.compile(rf"^{re.escape(path.strip('/'))}['’]s profile picture$", re.I)
         avatar = page.locator('header').get_by_alt_text(alt)
         if avatar.count():
@@ -213,6 +224,8 @@ def profile_data(context, username):
     for node in view.records:
         if identifier(node) != uid:
             continue
+        if isinstance(node.get('has_clips'), bool):
+            data['has_clips'] = data.get('has_clips', False) or node['has_clips']
         for k in ('full_name', 'biography', 'is_private', 'friendship_status', 'media_count', 'all_media_count',
                   'profile_pic_url', 'profile_pic_url_hd', 'hd_profile_pic_url_info', 'follower_count',
                   'following_count', 'is_verified', 'external_url', 'is_business_account', 'has_blocked_viewer'):
@@ -222,7 +235,7 @@ def profile_data(context, username):
         raise AbortDownloadException('This profile is not accessible to the current session.')
     if view.avatar and not data.get('profile_pic_url_hd'):
         data['profile_pic_url_hd'] = view.avatar
-    return data, list(view.links)
+    return data, list(view.links), view.reels_tab
 
 
 def post_data(context, path, code, username=None):

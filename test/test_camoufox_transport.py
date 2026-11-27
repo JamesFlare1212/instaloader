@@ -86,6 +86,20 @@ class Fixture(BaseHTTPRequestHandler):
             elif resource == 'profile-data' and name == 'prefixed':
                 data = b'for (;;);' + data
             self.reply(data, 'text/javascript; charset=utf-8'); return
+        elif path in ('/noclips/', '/notab/', '/conflict/', '/partialtabs/', '/tabpresent/'):
+            name = path.strip('/')
+            user = dict(USER, username=name)
+            if name != 'notab':
+                user['has_clips'] = name == 'conflict'
+            records = [user]
+            html = f'<nav role="tablist"><a role="tab" href="/{name}/">Posts</a>'
+            if name != 'partialtabs':
+                html += f'<a role="tab" href="/{name}/tagged/">Tagged</a>'
+            if name == 'tabpresent':
+                html += f'<a role="tab" href="/{name}/reels/">Reels</a>'
+            html += '</nav>'
+        elif path in ('/conflict/reels/', '/partialtabs/reels/', '/tabpresent/reels/'):
+            self.reply(b'', status=302, headers=[('Location', path[:-6])]); return
         elif path == '/demo/':
             records = [USER]
             html = ('<header><img alt="demo\'s profile picture" src="/asset.jpg"></header>'
@@ -199,6 +213,18 @@ class BrowserPagesTest(unittest.TestCase):
         resumed = p.get_posts(); resumed.thaw(frozen)
         self.assertEqual(next(resumed).shortcode, 'POST')
         self.assertEqual(list(resumed), [])
+
+    def test_reels_tab_evidence(self):
+        for name in ('noclips', 'notab', 'conflict', 'partialtabs', 'tabpresent'):
+            with self.subTest(name=name):
+                p = Profile.from_username(self.ctx, name)
+                if name in ('noclips', 'notab'):
+                    self.assertEqual(list(p.get_reels()), [])
+                    self.assertNotIn(f'/{name}/reels/', [path for path, _ in self.server.seen])
+                else:
+                    with self.assertRaises(BadResponseException):
+                        p.get_reels()
+                    self.assertIn(f'/{name}/reels/', [path for path, _ in self.server.seen])
 
     def test_secondary_page_collections(self):
         users = TopSearchResults(self.ctx, 'demo').get_profiles()

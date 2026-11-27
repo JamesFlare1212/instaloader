@@ -718,6 +718,7 @@ class Profile:
         self._has_full_metadata = False
         # The profile's data embedded in its page, including its first posts, if loaded from there when not logged in
         self._browser_links: List[str] = []
+        self._browser_reels_tab: Optional[bool] = None
         self._iphone_struct_ = None
         if 'iphone_struct' in node:
             # if loaded from JSON with load_structure_from_file()
@@ -725,10 +726,11 @@ class Profile:
 
     @classmethod
     def from_username(cls, context: InstaloaderContext, username: str) -> "Profile":
-        node, links = browserpages.profile_data(context, username)
+        node, links, reels_tab = browserpages.profile_data(context, username)
         profile = cls(context, cls._normalize_profile_data(node))
         profile._has_full_metadata = True
         profile._browser_links = links
+        profile._browser_reels_tab = reels_tab
         context.profile_id_cache[profile.userid] = profile
         return profile
 
@@ -775,6 +777,7 @@ class Profile:
             profile = Profile.from_username(self._context, self._node['username'])
             self._node = profile._node  # pylint:disable=protected-access
             self._browser_links = profile._browser_links  # pylint:disable=protected-access
+            self._browser_reels_tab = profile._browser_reels_tab  # pylint:disable=protected-access
             self._has_full_metadata = True
 
     @staticmethod
@@ -1000,7 +1003,14 @@ class Profile:
         return browserpages.grid(self._context, f'/{self.username}/tagged/')
 
     def get_reels(self) -> NodeIterator[Post]:
-        return browserpages.grid(self._context, f'/{self.username}/reels/', self.username, reels=True)
+        path = f'/{self.username}/reels/'
+        linked = any(link.rstrip('/').lower() == path.rstrip('/') for link in self._browser_links)
+        if self._browser_reels_tab is False and not linked and self._node.get('has_clips') is not True:
+            reason = ('profile reports no clips and has no Reels tab' if self._node.get('has_clips') is False
+                      else 'no Reels tab on the visible profile')
+            self._context.log(f'{self.username}: {reason}; skipping Reels.')
+            return browserpages.snapshot_iterator(self._context, path + '#no-tab', [], lambda n: Post(self._context, n))
+        return browserpages.grid(self._context, path, self.username, reels=True)
 
     def get_igtv_posts(self) -> NodeIterator[Post]:
         return browserpages.grid(self._context, f'/{self.username}/channel/', self.username)

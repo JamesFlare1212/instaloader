@@ -42,7 +42,11 @@ account identity, not access to other endpoints.
 
 The reader never sends hand-built GraphQL queries or calls the mobile API.
 The corresponding low-level API methods reject calls. A redirect away from a
-requested tab is not evidence of an empty collection. Login or verification
+requested tab is not evidence of an empty collection. For Reels, a recognized,
+rendered profile tab bar without the Reels tab skips that collection unless the
+page also supplies a Reels link or explicitly reports clips. This describes the
+visible profile, not an account's historical content. Incomplete or conflicting
+evidence does not turn a redirected Reels request into a successful empty result. Login or verification
 pages and access restrictions stop the run; there is no anonymous retry.
 Opening the Stories viewer **may mark a story as seen**.
 
