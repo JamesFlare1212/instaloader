@@ -3,7 +3,7 @@
 import base64
 import os
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager, suppress
 from http.client import HTTPMessage
 from io import BytesIO
 from pathlib import Path
@@ -24,9 +24,9 @@ from . import browserpages
 from .exceptions import BadResponseException, InvalidArgumentException, LoginException, TwoFactorAuthRequiredException
 
 
-_FETCH = '''async ({url, method, timeout}) => {
+_FETCH = '''async ({url, method, headers, timeout}) => {
     const response = await fetch(url, {
-        method, redirect: 'manual', credentials: 'omit', cache: 'no-store',
+        method, headers, redirect: 'manual', credentials: 'omit', cache: 'no-store',
         signal: timeout ? AbortSignal.timeout(timeout) : undefined
     });
     return response.body?.getReader() ?? null;
@@ -123,6 +123,36 @@ class _ResponseBody:
         self.close()
 
 
+class _ReusableTab:
+    def __init__(self, *, media=False):
+        self.media = media
+        self.key = self.context = self.page = None
+
+    def close(self):
+        context = self.context
+        self.key = self.context = self.page = None
+        if context is not None and not context.is_closed():
+            context.close()
+
+    @contextmanager
+    def use(self, browser, key, *, cookies=(), **options):
+        try:
+            if self.key != key or self.page is None or self.page.is_closed():
+                self.close()
+                self.context = browser.new_context(service_workers='block', **options)
+                if self.media:
+                    self.context.route('**/*', lambda route: route.abort())
+                elif cookies:
+                    self.context.add_cookies(cookies)
+                self.page = self.context.new_page()
+                self.key = key
+            yield self.page
+        except BaseException:
+            with suppress(BrowserError):
+                self.close()
+            raise
+
+
 class CamoufoxTransport(BaseAdapter):
     """One lazy, thread-confined browser per loader. Sessions share no browser storage."""
 
@@ -132,8 +162,9 @@ class CamoufoxTransport(BaseAdapter):
         self._stack = ExitStack()
         self._browser = None
         self._login_context = None
-        self._view_context = None
-        self._view_key = None
+        self._view = _ReusableTab()
+        self._media = _ReusableTab(media=True)
+        self._document_path = '/.instaloader-' + uuid4().hex
 
     def session(self):
         session = requests.Session()
@@ -155,7 +186,7 @@ class CamoufoxTransport(BaseAdapter):
     def _get_browser(self):
         if self._browser is None or not self._browser.is_connected():
             self._stack.close()
-            self._view_key, self._view_context = None, None
+            self._login_context = None
             try:
                 binary = Path(launch_path()).resolve(strict=True)
                 pw = self._stack.enter_context(sync_playwright())
@@ -163,6 +194,8 @@ class CamoufoxTransport(BaseAdapter):
                 headless = env.get('INSTALOADER_CAMOUFOX_HEADED') != '1'
                 self._browser = pw.firefox.launch(executable_path=binary, env=env, headless=headless)
                 self._stack.callback(self._browser.close)
+                self._stack.callback(self._view.close)
+                self._stack.callback(self._media.close)
             except Exception as err:
                 self._stack.close()
                 raise requests.ConnectionError('Cannot launch Camoufox. Install its system dependencies and run '
@@ -183,24 +216,18 @@ class CamoufoxTransport(BaseAdapter):
             browser = self._get_browser()
             cookies = list(_cookies(request))
             key = (session, cookies, proxy, settings['verify'], request.headers.get('User-Agent'))
-            if self._view_key != key or self._view_context is None:
-                if self._view_context:
-                    self._view_context.close()
-                self._view_context = browser.new_context(
-                    proxy=_proxy(proxy), ignore_https_errors=not settings['verify'],
-                    user_agent=request.headers.get('User-Agent'), service_workers='block', locale='en-US')
-                self._view_context.add_cookies(cookies)
-                self._view_key = key
-            with closing(self._view_context.new_page()) as page:
+            with self._view.use(browser, key, cookies=cookies, proxy=_proxy(proxy), locale='en-US',
+                                ignore_https_errors=not settings['verify'], user_agent=key[-1]) as page:
                 result = browserpages.read_view(page, path, select, scroll, viewer, int(timeout * 1000),
                                                 fatal_codes, panel)
+                page.goto('about:blank', wait_until='commit', timeout=int(timeout * 1000))
             # Keep the public session jar in sync with the browser that served this page.
             host = urlsplit(request.url).hostname
             domains = {host, 'instagram.com'} if host == 'www.instagram.com' else {host}
             for cookie in list(session.cookies):
                 if not cookie.domain or cookie.domain.lstrip('.') in domains:
                     session.cookies.clear(cookie.domain, cookie.path, cookie.name)
-            for cookie in self._view_context.cookies():
+            for cookie in self._view.context.cookies():
                 if cookie['domain'].lstrip('.') not in domains:
                     continue
                 expiry = int(cookie['expires']) if cookie['expires'] > 0 else None
@@ -210,7 +237,7 @@ class CamoufoxTransport(BaseAdapter):
                 saved.domain_specified = cookie['domain'].startswith('.')
                 session.cookies.set_cookie(saved)
             updated = session.prepare_request(requests.Request('GET', request.url))
-            self._view_key = (session, list(_cookies(updated)), *key[2:])
+            self._view.key = (session, list(_cookies(updated)), *key[2:])
             return result
 
         try:
@@ -330,13 +357,11 @@ class CamoufoxTransport(BaseAdapter):
         origin = f'{parsed.scheme}://{parsed.netloc}'
         millis = 0 if timeout is None else max(1, int(timeout * 1000))
         headers = {k: v for k, v in request.headers.items() if k.lower() in ('accept', 'range')}
-        with closing(self._get_browser().new_context(user_agent=request.headers.get('User-Agent'),
-                                                      ignore_https_errors=not verify, proxy=_proxy(proxy),
-                                                      service_workers='block')) as context:
-            page = context.new_page()
+        key = (request.headers.get('User-Agent'), verify, proxy)
+        with self._media.use(self._get_browser(), key, user_agent=key[0], ignore_https_errors=not verify,
+                             proxy=_proxy(proxy)) as page, ExitStack() as transfer:
             page.set_default_timeout(millis)
-            # No remote document or third-party script executes in this context.
-            document = origin + '/.instaloader-' + uuid4().hex
+            document = origin + self._document_path
 
             def dispatch(route):
                 if route.request.url == document and route.request.is_navigation_request():
@@ -346,11 +371,14 @@ class CamoufoxTransport(BaseAdapter):
                 else:
                     route.abort()
 
-            context.route('**/*', dispatch)
-            page.goto(document, wait_until='commit')
-            page.set_extra_http_headers(headers)
+            page.route('**/*', dispatch)
+            transfer.callback(page.unroute, '**/*', dispatch)
+            if page.url != document:
+                page.goto(document, wait_until='commit')
             with page.expect_response(lambda r: r.request.resource_type == 'fetch') as received:
-                reader = page.evaluate_handle(_FETCH, {'method': request.method, 'url': request.url, 'timeout': millis})
+                reader = page.evaluate_handle(_FETCH, {'method': request.method, 'url': request.url,
+                                                       'headers': headers, 'timeout': millis})
+            transfer.callback(reader.dispose)
             wire = received.value
             response = requests.Response()
             response.status_code, response.reason = wire.status, wire.status_text
@@ -360,7 +388,7 @@ class CamoufoxTransport(BaseAdapter):
             msg = HTTPMessage()
             for header in wire.headers_array():
                 msg[header['name']] = header['value']
-            # The returned Response owns this file after the ephemeral context closes.
+            # The returned Response owns its file independently of the browser tab.
             raw = SpooledTemporaryFile(max_size=1024 * 1024) if stream else BytesIO()  # pylint:disable=consider-using-with
             try:
                 while (chunk := reader.evaluate(_READ)) is not None:

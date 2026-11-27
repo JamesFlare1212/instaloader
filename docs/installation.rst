@@ -21,7 +21,12 @@ The CLI and Python API use the same Camoufox transport. To show its Firefox
 window during requests, set ``INSTALOADER_CAMOUFOX_HEADED=1`` before starting
 Instaloader (in PowerShell: ``$env:INSTALOADER_CAMOUFOX_HEADED = "1"``).
 This changes window visibility only. Both modes navigate the normal site UI.
-Unset the variable to run headless.
+Unset the variable to run headless. During an archive run the loader reuses a
+content tab and a separate anonymous media tab rather than opening a window per
+item. Camoufox may display these as separate windows. The content tab returns
+to a blank page between visits so the previous page does not keep running.
+Changing session or connection settings can replace a tab; login and identity
+checks have their own temporary windows. Closing the loader closes its tabs.
 
 Existing session files, media filenames and JSON/XZ containers keep their
 formats. New iterators freeze lists of observed page links, not server-side

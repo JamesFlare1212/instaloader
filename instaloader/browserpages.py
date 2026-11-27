@@ -132,6 +132,14 @@ def read_view(page, path, select, scroll, viewer, timeout, fatal_codes, panel):
 
     page.on('response', observe)
     try:
+        return _read_document(page, path, select, scroll, viewer, timeout, panel, view, accept, check)
+    finally:
+        page.remove_listener('response', observe)
+
+
+def _read_document(page, path, select, scroll, viewer, timeout, panel, view, accept, check):
+    origin = urlsplit(SITE).netloc
+    try:
         response = page.goto(SITE + path, wait_until='domcontentloaded', timeout=timeout)
     except BrowserError as err:
         raise AbortDownloadException('Browser navigation failed; stopping without a retry.') from err

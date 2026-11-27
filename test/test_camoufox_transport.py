@@ -8,6 +8,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 import requests
+from playwright.sync_api import BrowserContext
 
 from instaloader import (AbortDownloadException, BadResponseException, Instaloader, InvalidArgumentException,
                          Hashtag, Profile, TopSearchResults, TwoFactorAuthRequiredException)
@@ -71,6 +72,7 @@ class Fixture(BaseHTTPRequestHandler):
         elif path == '/denied/':
             self.reply(b'', status=429); return
         elif path in ('/asset.jpg', '/asset.mp4'):
+            self.server.transfers.append((self.command, self.headers.get('Range'), cookie))
             self.reply(MEDIA, 'image/jpeg' if path.endswith('jpg') else 'video/mp4'); return
         elif path in ('/split/', '/prefixed/'):
             name = path.strip('/')
@@ -156,6 +158,7 @@ class BrowserPagesTest(unittest.TestCase):
         self.ctx = self.loader.context
         self.ctx.load_session('fixture', {})
         self.server.seen = []
+        self.server.transfers = []
         cookie = requests.cookies.create_cookie('sessionid', 'fixture', domain='127.0.0.1')
         cookie.domain_specified = False
         self.ctx._session.cookies.set_cookie(cookie)
@@ -190,6 +193,54 @@ class BrowserPagesTest(unittest.TestCase):
                 paths = [path for path, _ in self.server.seen]
                 self.assertEqual(paths.count(f'/{name}/'), 1)
                 self.assertEqual(paths.count(f'/{name}/profile-data'), 1)
+
+    def test_reuse_tabs_without_sharing_visits_or_media_credentials(self):
+        pages = []
+        original = BrowserContext.new_page
+        worker = self.ctx._transport._worker
+        def counted(context):
+            page = original(context)
+            pages.append(page)
+            return page
+
+        with patch.object(BrowserContext, 'new_page', counted):
+            def read_post():
+                return self.ctx.browser_page('/p/POST/', lambda n: n.get('code') == 'POST')
+            first = read_post()
+            count = len(first.records)
+            self.assertGreater(count, 0)
+            self.assertEqual(len(read_post().records), count)
+            self.assertEqual(len(first.records), count)  # No stale response observers.
+            self.assertEqual(len(pages), 1)
+            self.assertEqual(pages[0].url, 'about:blank')
+
+            url = self.origin + '/asset.jpg'
+            with self.ctx._session.get(url, headers={'Range': 'bytes=0-42'}) as image:
+                self.assertEqual(image.content, MEDIA)
+            with self.ctx.head(url) as info:
+                self.assertEqual(int(info.headers['Content-Length']), len(MEDIA))
+            other = url.replace('127.0.0.1', 'localhost')
+            with patch('instaloader.camoufoxtransport._media_url', lambda u: u == other):
+                with self.ctx.get_raw(other) as image:
+                    self.assertEqual(image.content, MEDIA)
+            self.assertEqual(self.server.transfers[-3:], [('GET', 'bytes=0-42', ''), ('HEAD', None, ''),
+                                                         ('GET', None, '')])
+            self.assertEqual(len(pages), 2)
+            self.assertIsNot(pages[0].context, pages[1].context)
+            self.assertTrue(worker.submit(pages[1].evaluate,
+                                          "fetch('/asset.jpg').then(() => false, () => true)").result())
+            self.assertEqual(len(self.server.transfers), 3)  # Idle media tab is locked.
+
+            worker.submit(pages[1].close).result()
+            with self.ctx.get_raw(url) as image:
+                self.assertEqual(image.content, MEDIA)
+            self.assertEqual(len(pages), 3)
+            with self.ctx.anonymous_copy():
+                read_post()
+            self.assertEqual(len(pages), 4)
+            self.assertTrue(pages[0].is_closed())
+            self.assertEqual([c for p,c in self.server.seen if p == '/p/POST/'],
+                             ['sessionid=fixture', 'sessionid=fixture', ''])
 
     def test_login_and_access_gates(self):
         self.assertEqual(self.loader.test_login(), 'fixture')
