@@ -124,12 +124,10 @@ class NodeIterator(Iterator[T]):
                 self._page_index, self._total_index = page_index, total_index
                 raise
             item = self._node_wrapper(node)
-            if self._is_first is not None:
-                if self._is_first(item, self.first_item):
-                    self._first_node, self._first_item = node, item
-            else:
-                if self._first_node is None:
-                    self._first_node, self._first_item = node, item
+            is_first = (self._first_node is None if self._is_first is None
+                        else self._is_first(item, self.first_item))
+            if is_first:
+                self._first_node, self._first_item = node, item
             return item
         if self._data.get('page_info', {}).get('has_next_page'):
             query_response = self._query(self._data['page_info']['end_cursor'])
