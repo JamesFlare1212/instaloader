@@ -33,7 +33,6 @@ class ExitCode(IntEnum):
     UNEXPECTED_ERROR = 99
 
 def usage_string():
-    # NOTE: duplicated in README.rst and docs/index.rst
     argv0 = os.path.basename(sys.argv[0])
     argv0 = "instaloader" if argv0 == "__main__.py" else argv0
     return """
@@ -55,9 +54,6 @@ def http_status_code_list(code_list_str: str) -> List[int]:
 def filterstr_to_filterfunc(filter_str: str, item_type: type):
     """Takes an --post-filter=... or --storyitem-filter=... filter
      specification and makes a filter_func Callable out of it."""
-
-    # The filter_str is parsed, then all names occurring in its AST are replaced by loads to post.<name>. A
-    # function Post->bool is returned which evaluates the filter with the post as 'post' in its namespace.
 
     class TransformFilterAst(ast.NodeTransformer):
         def visit_Name(self, node: ast.Name):
@@ -146,7 +142,6 @@ def _main(instaloader: Instaloader, targetlist: List[str],
           browser: Optional[str] = None,
           cookiefile: Optional[str] = None) -> ExitCode:
     """Download set of profiles, hashtags etc. and handle logging in and session files if desired."""
-    # Parse and generate filter function
     post_filter = None
     if post_filter_str is not None:
         post_filter = filterstr_to_filterfunc(post_filter_str, Post)
@@ -159,12 +154,10 @@ def _main(instaloader: Instaloader, targetlist: List[str],
     if latest_stamps_file is not None:
         latest_stamps = LatestStamps(latest_stamps_file)
         instaloader.context.log(f"Using latest stamps from {latest_stamps_file}.")
-    # load cookies if browser is not None
     if browser and bc3_library:
         import_session(browser.lower(), instaloader, cookiefile)
     elif browser and not bc3_library:
         raise InvalidArgumentException("browser_cookie3 library is needed to load cookies from browsers")
-    # Login, if desired
     if username is not None:
         if not re.match(r"^[A-Za-z0-9._]+$", username):
             instaloader.context.error("Warning: Parameter \"{}\" for --login is not a valid username.".format(username))
@@ -179,7 +172,6 @@ def _main(instaloader: Instaloader, targetlist: List[str],
                 try:
                     instaloader.login(username, password)
                 except TwoFactorAuthRequiredException:
-                    # https://github.com/instaloader/instaloader/issues/1217
                     instaloader.context.error("Warning: There have been reports of 2FA currently not working. "
                                               "Consider importing session cookies from your browser with "
                                               "--load-cookies.")
@@ -198,15 +190,12 @@ def _main(instaloader: Instaloader, targetlist: List[str],
                     print("\nInterrupted by user.", file=sys.stderr)
                     return ExitCode.USER_ABORTED
         instaloader.context.log("Logged in as %s." % username)
-    # since 4.2.9 login is required for geotags
     if instaloader.download_geotags and not instaloader.context.is_logged_in:
         instaloader.context.error("Warning: Login is required to download geotags of posts.")
-    # Try block for KeyboardInterrupt (save session on ^C)
     profiles = set()
 
     exit_code = ExitCode.SUCCESS
     try:
-        # Generate set of profiles, already downloading non-profile targets
         for target in targetlist:
             if (target.endswith('.json') or target.endswith('.json.xz')) and os.path.isfile(target):
                 with instaloader.context.error_catcher(target):
@@ -230,7 +219,6 @@ def _main(instaloader: Instaloader, targetlist: List[str],
                         raise InvalidArgumentException("{} JSON file not supported as target"
                                                        .format(structure.__class__.__name__))
                 continue
-            # strip '/' characters to be more shell-autocompletion-friendly
             target = target.rstrip('/')
             with instaloader.context.error_catcher(target):
                 if re.match(r"^@[A-Za-z0-9._]+$", target):
@@ -292,16 +280,12 @@ def _main(instaloader: Instaloader, targetlist: List[str],
     except AbortDownloadException as exc:
         print("\nDownload aborted: {}.".format(exc), file=sys.stderr)
         exit_code = ExitCode.DOWNLOAD_ABORTED
-    # Save session if it is useful
     if instaloader.context.is_logged_in:
         instaloader.save_session_to_file(sessionfile)
-    # User might be confused if Instaloader does nothing
     if not targetlist:
         if instaloader.context.is_logged_in:
-            # Instaloader did at least save a session file
             instaloader.context.log("No targets were specified, thus nothing has been downloaded.")
         else:
-            # Instaloader did not do anything
             instaloader.context.log("usage:" + usage_string())
             exit_code = ExitCode.INIT_FAILURE
     return exit_code
@@ -517,7 +501,6 @@ def main():
         if args.login and args.load_cookies:
             raise InvalidArgumentException('--load-cookies and --login cannot be used together.')
 
-        # Determine what to download
         download_profile_pic = not args.no_profile_pic or args.profile_pic_only
         download_posts = not (args.no_posts or args.stories_only or args.profile_pic_only)
         download_stories = args.stories or args.stories_only
