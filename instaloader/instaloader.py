@@ -62,8 +62,7 @@ def get_default_stamps_filename() -> str:
 
 
 def format_string_contains_key(format_string: str, key: str) -> bool:
-    # pylint:disable=unused-variable
-    for literal_text, field_name, format_spec, conversion in string.Formatter().parse(format_string):
+    for _, field_name, _, _ in string.Formatter().parse(format_string):
         if field_name and (field_name == key or field_name.startswith(key + '.')):
             return True
     return False
@@ -837,7 +836,6 @@ class Instaloader:
             totalcount = user_story.itemcount
             count = 1
             if latest_stamps is not None:
-                # pylint:disable=cell-var-from-loop
                 last_scraped = latest_stamps.get_last_story_timestamp(name)
                 scraped_timestamp = datetime.now().astimezone()
             for item in user_story.get_items():
@@ -1394,7 +1392,7 @@ class Instaloader:
         for i, profile in enumerate(profiles, start=1):
             self.context.log("[{0:{w}d}/{1:{w}d}] Downloading profile {2}".format(i, len(profiles), profile.username,
                                                                                   w=len(str(len(profiles)))))
-            with error_handler(profile.username):  # type: ignore
+            with error_handler(profile.username):
                 profile_name = profile.username
 
                 if profile_pic:

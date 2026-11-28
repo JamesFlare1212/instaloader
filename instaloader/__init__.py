@@ -5,7 +5,7 @@ __version__ = '4.16'
 
 
 try:
-    import win_unicode_console  # type: ignore[import-not-found]
+    import win_unicode_console  # type: ignore[import-not-found,import-untyped]
 except ImportError:
     pass
 else:

@@ -198,7 +198,6 @@ class Post:
     @classmethod
     def from_shortcode(cls, context: InstaloaderContext, shortcode: str) -> "Post":
         """Create a post object from a given shortcode"""
-        # pylint:disable=protected-access
         post = cls(context, {'shortcode': shortcode})
         post._node = post._full_metadata
         return post
@@ -1399,7 +1398,6 @@ class Hashtag:
         :param name: Hashtag, without preceding '#'
         :raises: :class:`QueryReturnedNotFoundException`
         """
-        # pylint:disable=protected-access
         hashtag = cls(context, {'name': name.lower()})
         hashtag._obtain_metadata()
         return hashtag
