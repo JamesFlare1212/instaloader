@@ -1,5 +1,6 @@
 from typing import Any, Callable, Dict, Iterator, Optional, TypeVar
 
+from .exceptions import InvalidArgumentException
 from .instaloadercontext import InstaloaderContext
 
 T = TypeVar('T')
@@ -27,10 +28,7 @@ class SectionIterator(Iterator[T]):
         return self
 
     def _query(self, max_id: Optional[str] = None) -> Dict[str, Any]:
-        pagination_variables = {"max_id": max_id} if max_id is not None else {}
-        return self._sections_extractor(
-            self._context.get_json(self._query_path, params={"__a": 1, "__d": "dis", **pagination_variables})
-        )
+        raise InvalidArgumentException('Raw section queries are not available in the browser backend.')
 
     def __next__(self) -> T:
         if self._page_index < len(self._data['sections']):

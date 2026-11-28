@@ -4,6 +4,8 @@ from typing import Optional
 from os.path import dirname
 from os import makedirs
 
+from .exceptions import InvalidArgumentException
+
 
 class LatestStamps:
     """LatestStamps class.
@@ -52,12 +54,9 @@ class LatestStamps:
 
     def rename_profile(self, old_profile: str, new_profile: str):
         """Renames a profile."""
-        self._ensure_section(new_profile)
-        for option in [self.PROFILE_ID, self.PROFILE_PIC, self.POST_TIMESTAMP,
-                       self.TAGGED_TIMESTAMP, self.IGTV_TIMESTAMP, self.STORY_TIMESTAMP]:
-            if self.data.has_option(old_profile, option):
-                value = self.data.get(old_profile, option)
-                self.data.set(new_profile, option, value)
+        if self.data.has_section(new_profile):
+            raise InvalidArgumentException(f'Stamps for {new_profile} already exist; refusing to overwrite them.')
+        self.data[new_profile] = dict(self.data[old_profile])
         self.data.remove_section(old_profile)
         self._save()
 
@@ -119,8 +118,19 @@ class LatestStamps:
         except configparser.Error:
             return ""
 
-    def set_profile_pic(self, profile_name: str, profile_pic: str):
+    def get_profile_pic_file(self, profile_name: str):
+        try:
+            size = self.data.getint(profile_name, 'profile-pic-size')
+            value = self.data.get(profile_name, 'profile-pic-date')
+            date = datetime.fromisoformat(value) if value else None
+            return (date, size) if size > 0 else None
+        except (configparser.Error, ValueError):
+            return None
+
+    def set_profile_pic(self, profile_name: str, profile_pic: str, *, date=None, size=None):
         """Sets filename of profile's last downloaded profile pic."""
         self._ensure_section(profile_name)
         self.data.set(profile_name, self.PROFILE_PIC, profile_pic)
+        self.data.set(profile_name, 'profile-pic-date', date.isoformat() if date is not None else '')
+        self.data.set(profile_name, 'profile-pic-size', str(size or 0))
         self._save()

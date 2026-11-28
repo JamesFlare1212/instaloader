@@ -1,5 +1,6 @@
 import getpass
 import json
+import lzma
 import os
 import platform
 import re
@@ -7,35 +8,34 @@ import shutil
 import string
 import sys
 import tempfile
+from collections import deque
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from functools import wraps
 from io import BytesIO
+from itertools import islice
 from pathlib import Path
-from typing import Any, Callable, Dict, IO, Iterator, List, Optional, Set, Union, cast
+from typing import Any, Callable, IO, Iterator, List, Optional, Set, Union, cast
 from urllib.parse import urlparse
 
 import requests
-import urllib3  # type: ignore
+import urllib3
 
+from . import browserpages
 from .exceptions import *
-from .instaloadercontext import InstaloaderContext, RateController
+from .instaloadercontext import InstaloaderContext
 from .lateststamps import LatestStamps
 from .nodeiterator import NodeIterator, resumable_iteration
-from .sectioniterator import SectionIterator
 from .structures import (Hashtag, Highlight, JsonExportable, Post, PostLocation, Profile, Story, StoryItem,
                          load_structure_from_file, save_structure_to_file, PostSidecarNode, TitlePic)
 
 
 def _get_config_dir() -> str:
     if platform.system() == "Windows":
-        # on Windows, use %LOCALAPPDATA%\Instaloader
         localappdata = os.getenv("LOCALAPPDATA")
         if localappdata is not None:
             return os.path.join(localappdata, "Instaloader")
-        # legacy fallback - store in temp dir if %LOCALAPPDATA% is not set
         return os.path.join(tempfile.gettempdir(), ".instaloader-" + getpass.getuser())
-    # on Unix, use ~/.config/instaloader
     return os.path.join(os.getenv("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "instaloader")
 
 
@@ -65,8 +65,7 @@ def get_default_stamps_filename() -> str:
 
 
 def format_string_contains_key(format_string: str, key: str) -> bool:
-    # pylint:disable=unused-variable
-    for literal_text, field_name, format_spec, conversion in string.Formatter().parse(format_string):
+    for _, field_name, _, _ in string.Formatter().parse(format_string):
         if field_name and (field_name == key or field_name.startswith(key + '.')):
             return True
     return False
@@ -85,18 +84,11 @@ def _requires_login(func: Callable) -> Callable:
 def _retry_on_connection_error(func: Callable) -> Callable:
     """Decorator to retry the function max_connection_attempts number of times.
 
-    This is to decorate functions that do network requests that may fail. Note that
-    :meth:`.get_json`, :meth:`.get_iphone_json`, :meth:`.graphql_query` and :meth:`.graphql_node_list` already have
-    their own logic for retrying, hence functions that only use these for network access must not be decorated with this
-    decorator.
-
     .. versionchanged:: 4.16
        Decorated functions no longer need to accept an ``_attempt`` keyword argument.
     """
     @wraps(func)
     def call(instaloader, *args, **kwargs) -> Any:
-        # The failure we are currently retrying, if any. It tells us whether a ^C means "skip this
-        # download" rather than "abort everything", and whether to sleep before the next attempt.
         pending_error_string: Optional[str] = None
         for attempt in range(1, instaloader.context.max_connection_attempts + 1):
             try:
@@ -104,7 +96,7 @@ def _retry_on_connection_error(func: Callable) -> Callable:
                     instaloader.context.do_sleep()
                 return func(instaloader, *args, **kwargs)
             except (urllib3.exceptions.HTTPError, requests.exceptions.RequestException, ConnectionException) as err:
-                error_string = "{}({}): {}".format(func.__name__, ', '.join([repr(arg) for arg in args]), err)
+                error_string = f'{func.__name__}: {type(err).__name__} during media transfer'
                 if attempt == instaloader.context.max_connection_attempts:
                     raise ConnectionException(error_string) from None
                 instaloader.context.error(error_string + " [retrying; skip with ^C]", repeat_at_end=False)
@@ -181,6 +173,7 @@ class Instaloader:
     """Instaloader Class.
 
     :param quiet: :option:`--quiet`
+    :param headless: Run without a visible browser window. None uses the environment setting.
     :param user_agent: :option:`--user-agent`
     :param dirname_pattern: :option:`--dirname-pattern`, default is ``{target}``
     :param filename_pattern: :option:`--filename-pattern`, default is ``{date_utc}_UTC``
@@ -200,7 +193,6 @@ class Instaloader:
     :param storyitem_metadata_txt_pattern: :option:`--storyitem-metadata-txt`, default is empty (=none)
     :param max_connection_attempts: :option:`--max-connection-attempts`
     :param request_timeout: :option:`--request-timeout`, set per-request timeout (seconds)
-    :param rate_controller: Generator for a :class:`RateController` to override rate controlling behavior
     :param resume_prefix: :option:`--resume-prefix`, or None for :option:`--no-resume`.
     :param check_resume_bbd: Whether to check the date of expiry of resume files and reject them if expired.
     :param slide: :option:`--slide`
@@ -230,20 +222,19 @@ class Instaloader:
                  storyitem_metadata_txt_pattern: Optional[str] = None,
                  max_connection_attempts: int = 3,
                  request_timeout: float = 300.0,
-                 rate_controller: Optional[Callable[[InstaloaderContext], RateController]] = None,
                  resume_prefix: Optional[str] = "iterator",
                  check_resume_bbd: bool = True,
                  slide: Optional[str] = None,
                  fatal_status_codes: Optional[List[int]] = None,
                  iphone_support: bool = True,
                  title_pattern: Optional[str] = None,
-                 sanitize_paths: bool = False):
+                 sanitize_paths: bool = False,
+                 *, headless: Optional[bool] = None):
 
         self.context = InstaloaderContext(sleep, quiet, user_agent, max_connection_attempts,
-                                          request_timeout, rate_controller, fatal_status_codes,
-                                          iphone_support)
+                                          request_timeout, fatal_status_codes,
+                                          iphone_support, headless=headless)
 
-        # configuration parameters
         self.dirname_pattern = dirname_pattern or "{target}"
         self.filename_pattern = filename_pattern or "{date_utc}_UTC"
         if title_pattern is not None:
@@ -266,6 +257,13 @@ class Instaloader:
             else post_metadata_txt_pattern
         self.storyitem_metadata_txt_pattern = '' if storyitem_metadata_txt_pattern is None \
             else storyitem_metadata_txt_pattern
+        templates = (self.dirname_pattern, self.filename_pattern, self.post_metadata_txt_pattern)
+        simple_fields = {'target', 'profile', 'owner_username', 'shortcode', 'date', 'date_utc', 'date_local',
+                         'filename', 'caption', 'typename', 'mediaid'}
+        self.context.collect_grid_media = not (save_metadata or download_comments or download_geotags) and all(
+            field is None or (field in simple_fields and '{' not in (spec or ''))
+            for template in templates for _, field, spec, _ in string.Formatter().parse(template))
+        self.context.grid_needs_caption = any(format_string_contains_key(template, 'caption') for template in templates)
         self.resume_prefix = resume_prefix
         self.check_resume_bbd = check_resume_bbd
 
@@ -276,7 +274,6 @@ class Instaloader:
             splitted = self.slide.split('-')
             if len(splitted) == 1:
                 if splitted[0] == 'last':
-                    # download only last image of a sidecar
                     self.slide_start = -1
                 else:
                     if int(splitted[0]) > 0:
@@ -300,6 +297,7 @@ class Instaloader:
         new_loader = Instaloader(
             sleep=self.context.sleep,
             quiet=self.context.quiet,
+            headless=self.context.headless,
             user_agent=self.context.user_agent,
             dirname_pattern=self.dirname_pattern,
             filename_pattern=self.filename_pattern,
@@ -320,10 +318,12 @@ class Instaloader:
             fatal_status_codes=self.context.fatal_status_codes,
             iphone_support=self.context.iphone_support,
             sanitize_paths=self.sanitize_paths)
-        yield new_loader
-        self.context.error_log.extend(new_loader.context.error_log)
-        new_loader.context.error_log = []  # avoid double-printing of errors
-        new_loader.close()
+        try:
+            yield new_loader
+        finally:
+            self.context.error_log.extend(new_loader.context.error_log)
+            new_loader.context.error_log = []
+            new_loader.close()
 
     def close(self):
         """Close associated session objects and repeat error log."""
@@ -338,6 +338,12 @@ class Instaloader:
     def __repr__(self):
         return f"<Instaloader context={self.context}>"
 
+    def __already_downloaded(self, path: str) -> bool:
+        if not os.path.isfile(path):
+            return False
+        self.context.log(path + ' exists', end=' ', flush=True)
+        return True
+
     @_retry_on_connection_error
     def download_pic(self, filename: str, url: str, mtime: datetime,
                      filename_suffix: Optional[str] = None) -> bool:
@@ -348,8 +354,7 @@ class Instaloader:
         urlmatch = re.search('\\.[a-z0-9]*\\?', url)
         file_extension = url[-3:] if urlmatch is None else urlmatch.group(0)[1:-1]
         nominal_filename = filename + '.' + file_extension
-        if os.path.isfile(nominal_filename):
-            self.context.log(nominal_filename + ' exists', end=' ', flush=True)
+        if self.__already_downloaded(nominal_filename):
             return False
         resp = self.context.get_raw(url)
         if 'Content-Type' in resp.headers and resp.headers['Content-Type']:
@@ -358,8 +363,7 @@ class Instaloader:
             filename += header_extension
         else:
             filename = nominal_filename
-        if filename != nominal_filename and os.path.isfile(filename):
-            self.context.log(filename + ' exists', end=' ', flush=True)
+        if filename != nominal_filename and self.__already_downloaded(filename):
             return False
         self.context.write_raw(resp, filename)
         os.utime(filename, (datetime.now().timestamp(), mtime.timestamp()))
@@ -374,7 +378,6 @@ class Instaloader:
         os.makedirs(os.path.dirname(filename), exist_ok=True)
         save_structure_to_file(structure, filename)
         if isinstance(structure, (Post, StoryItem)):
-            # log 'json ' message when saving Post or StoryItem
             self.context.log('json', end=' ', flush=True)
 
     def update_comments(self, filename: str, post: Post) -> None:
@@ -523,7 +526,13 @@ class Instaloader:
             return os.path.join(self.dirname_pattern.format(),
                                 '{0}_{1}_{2}.{3}'.format(target, identifier, name_suffix, extension))
 
-    @_retry_on_connection_error
+    def _title_filename(self, url, target, name_suffix, owner_profile, date):
+        pic = TitlePic(owner_profile, target, name_suffix, os.path.basename(urlparse(url).path), date)
+        formatter = _PostPathFormatter(pic, self.sanitize_paths)
+        template = os.path.join(formatter.format(self.dirname_pattern, target=target),
+                                formatter.format(self.title_pattern, target=target))
+        return self.__prepare_filename(template, lambda: url) + '.jpg'
+
     def download_title_pic(
             self, url: str, target: Union[str, Path], name_suffix: str, owner_profile: Optional[Profile]
     ) -> None:
@@ -532,32 +541,40 @@ class Instaloader:
 
         .. versionadded:: 4.3"""
 
-        http_response = self.context.get_raw(url)
-        date_object: Optional[datetime] = None
-        if 'Last-Modified' in http_response.headers:
-            date_object = datetime.strptime(http_response.headers["Last-Modified"], '%a, %d %b %Y %H:%M:%S GMT')
-            date_object = date_object.replace(tzinfo=timezone.utc)
-            pic_bytes = None
-        else:
-            pic_bytes = http_response.content
-        ig_filename = url.split('/')[-1].split('?')[0]
-        pic_data = TitlePic(owner_profile, target, name_suffix, ig_filename, date_object)
-        dirname = _PostPathFormatter(pic_data, self.sanitize_paths).format(self.dirname_pattern, target=target)
-        filename_template = os.path.join(
-                dirname,
-                _PostPathFormatter(pic_data, self.sanitize_paths).format(self.title_pattern, target=target))
-        filename = self.__prepare_filename(filename_template, lambda: url) + ".jpg"
-        content_length = http_response.headers.get('Content-Length', None)
-        if os.path.isfile(filename) and (not self.context.is_logged_in or
-                                         (content_length is not None and
-                                          os.path.getsize(filename) >= int(content_length))):
-            self.context.log(filename + ' already exists')
-            return
-        os.makedirs(os.path.dirname(filename), exist_ok=True)
-        self.context.write_raw(pic_bytes if pic_bytes else http_response, filename)
-        if date_object:
-            os.utime(filename, (datetime.now().timestamp(), date_object.timestamp()))
-        self.context.log('')  # log output of _get_and_write_raw() does not produce \n
+        self._download_title_pic(url, target, name_suffix, owner_profile)
+
+    @_retry_on_connection_error
+    def _download_title_pic(self, url, target, name_suffix, owner_profile):
+        def destination(headers):
+            modified = headers.get('Last-Modified')
+            date = (datetime.strptime(modified, '%a, %d %b %Y %H:%M:%S GMT').replace(tzinfo=timezone.utc)
+                    if modified else None)
+            filename = self._title_filename(url, target, name_suffix, owner_profile, date)
+            length = headers.get('Content-Length', '')
+            hit = (length.isdecimal() and int(length) > 0 and os.path.isfile(filename)
+                   and os.path.getsize(filename) == int(length)
+                   and (date is None or int(os.path.getmtime(filename)) == int(date.timestamp())))
+            return filename, date, hit
+
+        probe = Path(self._title_filename(url, target, name_suffix, owner_profile, None))
+        if probe.is_file() or (self.title_pattern.endswith('{typename}') and
+                               next(probe.parent.glob('*_' + name_suffix + '.jpg'), None) is not None):
+            with suppress(BadResponseException):
+                with self.context.head(url) as response:
+                    filename, date, hit = destination(response.headers)
+                    if hit:
+                        self.context.log(filename + ' already exists')
+                        return filename, date
+        with self.context.get_raw(url) as response:
+            filename, date, hit = destination(response.headers)
+            if hit:
+                self.context.log(filename + ' already exists')
+                return filename, date
+            self.context.write_raw(response, filename)
+        if date:
+            os.utime(filename, (datetime.now().timestamp(), date.timestamp()))
+        self.context.log('')
+        return filename, date
 
     def download_profilepic_if_new(self, profile: Profile, latest_stamps: Optional[LatestStamps]) -> None:
         """
@@ -573,10 +590,15 @@ class Instaloader:
             return
         profile_pic_basename = profile.profile_pic_url_no_iphone.split('/')[-1].split('?')[0]
         saved_basename = latest_stamps.get_profile_pic(profile.username)
-        if saved_basename == profile_pic_basename:
-            return
-        self.download_profilepic(profile)
-        latest_stamps.set_profile_pic(profile.username, profile_pic_basename)
+        url = profile.profile_pic_url
+        saved = latest_stamps.get_profile_pic_file(profile.username)
+        if saved_basename == profile_pic_basename and saved is not None:
+            date, size = saved
+            filename = self._title_filename(url, profile.username, 'profile_pic', profile, date)
+            if os.path.isfile(filename) and os.path.getsize(filename) == size:
+                return
+        filename, date = self._download_title_pic(url, profile.username, 'profile_pic', profile)
+        latest_stamps.set_profile_pic(profile.username, profile_pic_basename, date=date, size=os.path.getsize(filename))
 
     def download_profilepic(self, profile: Profile) -> None:
         """Downloads and saves profile pic."""
@@ -628,7 +650,7 @@ class Instaloader:
         with open(filename, 'wb') as sessionfile:
             os.chmod(filename, 0o600)
             self.context.save_session_to_file(sessionfile)
-            self.context.log("Saved session to %s." % filename)
+            self.context.log(f"Saved session to {filename}")
 
     def load_session_from_file(self, username: str, filename: Optional[str] = None) -> None:
         """Internally stores :class:`requests.Session` object loaded from file.
@@ -643,7 +665,7 @@ class Instaloader:
                 filename = get_legacy_session_filename(username)
         with open(filename, 'rb') as sessionfile:
             self.context.load_session_from_file(username, sessionfile)
-            self.context.log("Loaded session from %s." % filename)
+            self.context.log(f"Loaded session from {filename}")
 
     def test_login(self) -> Optional[str]:
         """Returns the Instagram username to which given :class:`requests.Session` object belongs, or None."""
@@ -703,24 +725,15 @@ class Instaloader:
         :return: True if something was downloaded, False otherwise, i.e. file was already there
         """
 
-        def _already_downloaded(path: str) -> bool:
-            if not os.path.isfile(path):
-                return False
-            else:
-                self.context.log(path + ' exists', end=' ', flush=True)
-                return True
-
         def _all_already_downloaded(path_base, is_videos_enumerated) -> bool:
             if '{filename}' in self.filename_pattern:
-                # full URL needed to evaluate actual filename, cannot determine at
-                # this point if all sidecar nodes were already downloaded.
                 return False
             for idx, is_video in is_videos_enumerated:
                 if self.download_pictures and (not is_video or self.download_video_thumbnails):
-                    if not _already_downloaded("{0}_{1}.jpg".format(path_base, idx)):
+                    if not self.__already_downloaded("{0}_{1}.jpg".format(path_base, idx)):
                         return False
                 if is_video and self.download_videos:
-                    if not _already_downloaded("{0}_{1}.mp4".format(path_base, idx)):
+                    if not self.__already_downloaded("{0}_{1}.mp4".format(path_base, idx)):
                         return False
             return True
 
@@ -728,7 +741,6 @@ class Instaloader:
         filename_template = os.path.join(dirname, self.format_filename(post, target=target))
         filename = self.__prepare_filename(filename_template, lambda: post.url)
 
-        # Download the image(s) / video thumbnail and videos within sidecars if desired
         downloaded = True
         if post.typename == 'GraphSidecar':
             if (self.download_pictures or self.download_videos) and post.mediacount > 0:
@@ -748,54 +760,43 @@ class Instaloader:
                             suffix = None
                         video_url = sidecar_node.video_url
                         if self.download_pictures and (video_url is None or self.download_video_thumbnails):
-                            # pylint:disable=cell-var-from-loop
                             sidecar_filename = self.__prepare_filename(filename_template,
                                                                        lambda: sidecar_node.display_url)
-                            # Download sidecar picture or video thumbnail (--no-pictures implies --no-video-thumbnails)
                             downloaded &= self.download_pic(filename=sidecar_filename, url=sidecar_node.display_url,
                                                             mtime=post.date_local, filename_suffix=suffix)
                         if video_url is not None and self.download_videos:
-                            # pylint:disable=cell-var-from-loop
                             sidecar_filename = self.__prepare_filename(filename_template,
                                                                        lambda: video_url)
-                            # Download sidecar video if desired
                             downloaded &= self.download_pic(filename=sidecar_filename, url=video_url,
                                                             mtime=post.date_local, filename_suffix=suffix)
                 else:
                     downloaded = False
         elif post.typename == 'GraphImage':
-            # Download picture
             if self.download_pictures:
-                downloaded = (not _already_downloaded(filename + ".jpg") and
+                downloaded = (not self.__already_downloaded(filename + ".jpg") and
                               self.download_pic(filename=filename, url=post.url, mtime=post.date_local))
         elif post.typename == 'GraphVideo':
-            # Download video thumbnail (--no-pictures implies --no-video-thumbnails)
             if self.download_pictures and self.download_video_thumbnails:
                 with self.context.error_catcher("Video thumbnail of {}".format(post)):
-                    downloaded = (not _already_downloaded(filename + ".jpg") and
+                    downloaded = (not self.__already_downloaded(filename + ".jpg") and
                                   self.download_pic(filename=filename, url=post.url, mtime=post.date_local))
         else:
             self.context.error("Warning: {0} has unknown typename: {1}".format(post, post.typename))
 
-        # Save caption if desired
         metadata_string = _ArbitraryItemFormatter(post).format(self.post_metadata_txt_pattern).strip()
         if metadata_string:
             self.save_caption(filename=filename, mtime=post.date_local, caption=metadata_string)
 
-        # Download video if desired
         if post.is_video and self.download_videos:
-            downloaded &= (not _already_downloaded(filename + ".mp4") and
+            downloaded &= (not self.__already_downloaded(filename + ".mp4") and
                            self.download_pic(filename=filename, url=post.video_url, mtime=post.date_local))
 
-        # Download geotags if desired
         if self.download_geotags and post.location:
             self.save_location(filename, post.location, post.date_local)
 
-        # Update comments if desired
         if self.download_comments:
             self.update_comments(filename=filename, post=post)
 
-        # Save metadata as JSON if desired.
         if self.save_metadata:
             self.save_metadata_json(filename, post)
 
@@ -804,31 +805,25 @@ class Instaloader:
 
     @_requires_login
     def get_stories(self, userids: Optional[List[int]] = None) -> Iterator[Story]:
-        """Get available stories from followees or all stories of users whose ID are given.
-        Does not mark stories as seen.
-        To use this, one needs to be logged in
-
-        :param userids: List of user IDs to be processed in terms of downloading their stories, or None.
-        :raises LoginRequiredException: If called without being logged in.
-        """
-
-        if not userids:
-            data = self.context.graphql_query("d15efd8c0c5b23f0ef71f18bf363c704",
-                                              {"only_stories": True})["data"]["user"]
-            if data is None:
-                raise BadResponseException('Bad stories reel JSON.')
-            userids = list(edge["node"]["id"] for edge in data["feed_reels_tray"]["edge_reels_tray_to_reel"]["edges"])
-
-        def _userid_chunks():
-            assert userids is not None
-            userids_per_query = 50
-            for i in range(0, len(userids), userids_per_query):
-                yield userids[i:i + userids_per_query]
-
-        for userid_chunk in _userid_chunks():
-            stories = self.context.graphql_query("303a4ae99711322310f25250d988f3b7",
-                                                 {"reel_ids": userid_chunk, "precomposed_overlay": False})["data"]
-            yield from (Story(self.context, media) for media in stories['reels_media'])
+        tray = browserpages.story_tray(self.context) if userids is None else {}
+        targets = tray.keys() if userids is None else userids
+        for target in targets:
+            label = str(target)
+            try:
+                if isinstance(target, int):
+                    profile = Profile.from_id(self.context, target)
+                elif tray[target] is not None:
+                    profile = Profile(self.context, {'username': target, 'id': tray[target]})
+                else:
+                    profile = Profile.from_username(self.context, target)
+                label = profile.username
+                group = browserpages.story_group(self.context, profile)
+            except browserpages.PageIdentityUnavailable as err:
+                if self.context.raise_all_errors:
+                    raise
+                self.context.error(f'Stories of {label}: {err}')
+                continue
+            yield Story(self.context, group)
 
     @_requires_login
     def download_stories(self,
@@ -839,11 +834,10 @@ class Instaloader:
                          latest_stamps: Optional[LatestStamps] = None) -> None:
         """
         Download available stories from user followees or all stories of users whose ID are given.
-        Does not mark stories as seen.
-        To use this, one needs to be logged in
+        Opening the story viewer can mark stories as seen. Login is required.
 
         :param userids: List of user IDs or Profiles to be processed in terms of downloading their stories
-        :param fast_update: If true, abort when first already-downloaded picture is encountered
+        :param fast_update: Compatibility flag; existing media files are skipped without stopping iteration.
         :param filename_target: Replacement for {target} in dirname_pattern and filename_pattern
                or None if profile name should be used instead
         :param storyitem_filter: function(storyitem), which returns True if given StoryItem should be downloaded
@@ -854,10 +848,13 @@ class Instaloader:
            Add `latest_stamps` parameter.
         """
 
-        if not userids:
+        if userids is None:
             self.context.log("Retrieving all visible stories...")
             profile_count = None
         else:
+            for profile in userids:
+                if isinstance(profile, Profile):
+                    self.context.profile_id_cache[profile.userid] = profile
             userids = [p if isinstance(p, int) else p.userid for p in userids]
             profile_count = len(userids)
 
@@ -872,9 +869,9 @@ class Instaloader:
             totalcount = user_story.itemcount
             count = 1
             if latest_stamps is not None:
-                # pylint:disable=cell-var-from-loop
                 last_scraped = latest_stamps.get_last_story_timestamp(name)
                 scraped_timestamp = datetime.now().astimezone()
+            errors_before = len(self.context.error_log)
             for item in user_story.get_items():
                 if latest_stamps is not None:
                     if item.date_local <= last_scraped:
@@ -885,10 +882,8 @@ class Instaloader:
                 self.context.log("[%3i/%3i] " % (count, totalcount), end="", flush=True)
                 count += 1
                 with self.context.error_catcher('Download story from user {}'.format(name)):
-                    downloaded = self.download_storyitem(item, filename_target if filename_target else name)
-                    if fast_update and not downloaded:
-                        break
-            if latest_stamps is not None:
+                    self.download_storyitem(item, filename_target if filename_target else name)
+            if latest_stamps is not None and len(self.context.error_log) == errors_before:
                 latest_stamps.set_last_story_timestamp(name, scraped_timestamp)
 
     def download_storyitem(self, item: StoryItem, target: Union[str, Path]) -> bool:
@@ -898,13 +893,6 @@ class Instaloader:
         :param target: Replacement for {target} in dirname_pattern and filename_pattern
         :return: True if something was downloaded, False otherwise, i.e. file was already there
         """
-
-        def _already_downloaded(path: str) -> bool:
-            if not os.path.isfile(path):
-                return False
-            else:
-                self.context.log(path + ' exists', end=' ', flush=True)
-                return True
 
         date_local = item.date_local
         dirname = _PostPathFormatter(item, self.sanitize_paths).format(self.dirname_pattern, target=target)
@@ -916,18 +904,16 @@ class Instaloader:
             video_url = item.video_url
             if video_url:
                 filename = self.__prepare_filename(filename_template, lambda: str(video_url))
-                downloaded |= (not _already_downloaded(filename + ".mp4") and
+                downloaded |= (not self.__already_downloaded(filename + ".mp4") and
                                self.download_pic(filename=filename, url=video_url, mtime=date_local))
             else:
                 video_url_fetch_failed = True
         if video_url_fetch_failed or not item.is_video or self.download_video_thumbnails is True:
-            downloaded = (not _already_downloaded(filename + ".jpg") and
+            downloaded = (not self.__already_downloaded(filename + ".jpg") and
                           self.download_pic(filename=filename, url=item.url, mtime=date_local))
-        # Save caption if desired
         metadata_string = _ArbitraryItemFormatter(item).format(self.storyitem_metadata_txt_pattern).strip()
         if metadata_string:
             self.save_caption(filename=filename, mtime=item.date_local, caption=metadata_string)
-        # Save metadata as JSON if desired.
         if self.save_metadata is not False:
             self.save_metadata_json(filename, item)
         self.context.log()
@@ -935,24 +921,13 @@ class Instaloader:
 
     @_requires_login
     def get_highlights(self, user: Union[int, Profile]) -> Iterator[Highlight]:
-        """Get all highlights from a user.
-        To use this, one needs to be logged in.
-
-        .. versionadded:: 4.1
-
-        :param user: ID or Profile of the user whose highlights should get fetched.
-        :raises LoginRequiredException: If called without being logged in.
-        """
-
-        userid = user if isinstance(user, int) else user.userid
-        data = self.context.graphql_query("7c16654f22c819fb63d1183034a5162f",
-                                          {"user_id": userid, "include_chaining": False, "include_reel": False,
-                                           "include_suggested_users": False, "include_logged_out_extras": False,
-                                           "include_highlight_reels": True})["data"]["user"]['edge_highlight_reels']
-        if data is None:
-            raise BadResponseException('Bad highlights reel JSON.')
-        yield from (Highlight(self.context, edge['node'], user if isinstance(user, Profile) else None)
-                    for edge in data['edges'])
+        profile = user if isinstance(user, Profile) else Profile.from_id(self.context, user)
+        profile._obtain_metadata()
+        for link in profile._browser_links:
+            match = re.fullmatch(r'/stories/highlights/([0-9]+)/?', link)
+            if match:
+                group = browserpages.story_group(self.context, profile, match[1])
+                yield Highlight(self.context, group, profile)
 
     @_requires_login
     def download_highlights(self,
@@ -975,15 +950,13 @@ class Instaloader:
            feedback similar to the per-item download counter already present in this function.
 
         :param user: ID or Profile of the user whose highlights should get downloaded.
-        :param fast_update: If true, abort when first already-downloaded picture is encountered
+        :param fast_update: Compatibility flag; existing media files are skipped without stopping iteration.
         :param filename_target: Replacement for {target} in dirname_pattern and filename_pattern
                or None if profile name and the highlights' titles should be used instead
         :param storyitem_filter: function(storyitem), which returns True if given StoryItem should be downloaded
         :raises LoginRequiredException: If called without being logged in.
         """
-        user_highlights = list(self.get_highlights(user))
-        hl_size = len(user_highlights)
-        for hl_number, user_highlight in enumerate(user_highlights, start=1):
+        for hl_number, user_highlight in enumerate(self.get_highlights(user), start=1):
             name = user_highlight.owner_username
             highlight_target: Union[str, Path] = (filename_target
                                 if filename_target
@@ -991,11 +964,10 @@ class Instaloader:
                                       _PostPathFormatter.sanitize_path(user_highlight.title,
                                                                        self.sanitize_paths)))
             self.context.log(
-                "[{0:{w}d}/{1:{w}d}] Retrieving highlights \"{2}\" from profile {3}".format(
-                    hl_number, hl_size, user_highlight.title, name, w=len(str(hl_size))
-                )
+                f'[{hl_number}] Retrieving highlights "{user_highlight.title}" from profile {name}'
             )
-            self.download_highlight_cover(user_highlight, highlight_target)
+            with self.context.error_catcher('Download highlight cover'):
+                self.download_highlight_cover(user_highlight, highlight_target)
             totalcount = user_highlight.itemcount
             count = 1
             for item in user_highlight.get_items():
@@ -1006,9 +978,16 @@ class Instaloader:
                 count += 1
                 with self.context.error_catcher('Download highlights \"{}\" from user {}'.format(user_highlight.title,
                                                                                                  name)):
-                    downloaded = self.download_storyitem(item, highlight_target)
-                    if fast_update and not downloaded:
-                        break
+                    self.download_storyitem(item, highlight_target)
+
+    @contextmanager
+    def _post_media_mode(self, post_filter):
+        previous = self.context.use_grid_media
+        self.context.use_grid_media = self.context.collect_grid_media and post_filter is None and not self.save_metadata
+        try:
+            yield
+        finally:
+            self.context.use_grid_media = previous
 
     def posts_download_loop(self,
                             posts: Iterator[Post],
@@ -1042,8 +1021,7 @@ class Instaloader:
         :param total_count: Total number of posts returned by given iterator.
         :param owner_profile: Associated profile, if any.
         :param takewhile: Expression evaluated for each post. Once it returns false, downloading stops.
-        :param possibly_pinned: Number of posts that might be pinned. These posts do not cause download
-               to stop even if they've already been downloaded.
+        :param possibly_pinned: Number of leading posts to skip rather than stop on if takewhile returns false.
         """
         displayed_count = (max_count if total_count is None or max_count is not None and max_count < total_count
                            else total_count)
@@ -1052,7 +1030,7 @@ class Instaloader:
             sanitized_target = _PostPathFormatter.sanitize_path(target, self.sanitize_paths)
         if takewhile is None:
             takewhile = lambda _: True
-        with resumable_iteration(
+        with self._post_media_mode(post_filter), resumable_iteration(
                 context=self.context,
                 iterator=posts,
                 load=load_structure_from_file,
@@ -1062,12 +1040,13 @@ class Instaloader:
                 ),
                 check_bbd=self.check_resume_bbd,
                 enabled=self.resume_prefix is not None
-        ) as (is_resuming, start_index):
-            for number, post in enumerate(posts, start=start_index + 1):
+        ) as (_, start_index):
+            window = posts if max_count is None else islice(posts, max(0, max_count - start_index))
+            for number, post in enumerate(window, start=start_index + 1):
                 should_stop = not takewhile(post)
                 if should_stop and number <= possibly_pinned:
                     continue
-                if (max_count is not None and number > max_count) or should_stop:
+                if should_stop:
                     break
                 if displayed_count is not None:
                     self.context.log("[{0:{w}d}/{1:{w}d}] ".format(number, displayed_count,
@@ -1084,44 +1063,16 @@ class Instaloader:
                         self.context.error("{} skipped. Filter evaluation failed: {}".format(post, err))
                         continue
                 with self.context.error_catcher("Download {} of {}".format(post, target)):
-                    # The PostChangedException gets raised if the Post's id/shortcode changed while obtaining
-                    # additional metadata. This is most likely the case if a HTTP redirect takes place while
-                    # resolving the shortcode URL.
-                    # The `post_changed` variable keeps the fast-update functionality alive: A Post which is
-                    # obained after a redirect has probably already been downloaded as a previous Post of the
-                    # same Profile.
-                    # Observed in issue #225: https://github.com/instaloader/instaloader/issues/225
-                    post_changed = False
                     while True:
                         try:
-                            downloaded = self.download_post(post, target=target)
+                            self.download_post(post, target=target)
                             break
                         except PostChangedException:
-                            post_changed = True
                             continue
-                    if fast_update and not downloaded and not post_changed and number > possibly_pinned:
-                        # disengage fast_update for first post when resuming
-                        if not is_resuming or number > 0:
-                            break
 
     @_requires_login
     def get_feed_posts(self) -> Iterator[Post]:
-        """Get Posts of the user's feed.
-
-        :return: Iterator over Posts of the user's feed.
-        :raises LoginRequiredException: If called without being logged in.
-        """
-
-        params: Dict[str, Any] = {}
-        while True:
-            data = self.context.get_json("api/v1/feed/timeline/", params=params)
-            for item in data.get("feed_items", []):
-                media = item.get("media_or_ad")
-                if media and media.get("code") and media.get("ad_id") is None:
-                    yield Post.from_iphone_struct(self.context, media)
-            if not (data.get("more_available") and data.get("next_max_id")):
-                break
-            params = {"max_id": data["next_max_id"]}
+        yield from browserpages.grid(self.context, '/')
 
     @_requires_login
     def download_feed_posts(self, max_count: Optional[int] = None, fast_update: bool = False,
@@ -1137,7 +1088,7 @@ class Instaloader:
                                        post_filter=lambda post: post.viewer_has_liked)
 
         :param max_count: Maximum count of pictures to download
-        :param fast_update: If true, abort when first already-downloaded picture is encountered
+        :param fast_update: Compatibility flag; existing media files are skipped without stopping iteration.
         :param post_filter: function(post), which returns True if given picture should be downloaded
         :raises LoginRequiredException: If called without being logged in.
         """
@@ -1150,12 +1101,12 @@ class Instaloader:
         """Download user's saved pictures.
 
         :param max_count: Maximum count of pictures to download
-        :param fast_update: If true, abort when first already-downloaded picture is encountered
+        :param fast_update: Compatibility flag; existing media files are skipped without stopping iteration.
         :param post_filter: function(post), which returns True if given picture should be downloaded
         :raises LoginRequiredException: If called without being logged in.
         """
         self.context.log("Retrieving saved posts...")
-        assert self.context.username is not None  # safe due to @_requires_login; required by typechecker
+        assert self.context.username is not None
         node_iterator = Profile.own_profile(self.context).get_saved_posts()
         self.posts_download_loop(node_iterator, ":saved",
                                  fast_update, post_filter,
@@ -1163,22 +1114,8 @@ class Instaloader:
 
     @_requires_login
     def get_location_posts(self, location: str) -> Iterator[Post]:
-        """Get Posts which are listed by Instagram for a given Location.
-
-        :return:  Iterator over Posts of a location's posts
-        :raises LoginRequiredException: If called without being logged in.
-
-        .. versionadded:: 4.2
-
-        .. versionchanged:: 4.2.9
-           Require being logged in (as required by Instagram)
-        """
-        yield from SectionIterator(
-            self.context,
-            lambda d: d["native_location_data"]["recent"],
-            lambda m: Post.from_iphone_struct(self.context, m),
-            f"explore/locations/{location}/",
-        )
+        path = '/explore/locations/' + browserpages.segment(location, '[0-9]+') + '/'
+        yield from browserpages.grid(self.context, path)
 
     @_requires_login
     def download_location(self, location: str,
@@ -1195,7 +1132,7 @@ class Instaloader:
         :param location: Location to download, as Instagram numerical ID
         :param max_count: Maximum count of pictures to download
         :param post_filter: function(post), which returns True if given picture should be downloaded
-        :param fast_update: If true, abort when first already-downloaded picture is encountered
+        :param fast_update: Compatibility flag; existing media files are skipped without stopping iteration.
         :raises LoginRequiredException: If called without being logged in.
 
         .. versionadded:: 4.2
@@ -1209,19 +1146,7 @@ class Instaloader:
 
     @_requires_login
     def get_explore_posts(self) -> NodeIterator[Post]:
-        """Get Posts which are worthy of exploring suggested by Instagram.
-
-        :return: Iterator over Posts of the user's suggested posts.
-        :rtype: NodeIterator[Post]
-        :raises LoginRequiredException: If called without being logged in.
-        """
-        return NodeIterator(
-            self.context,
-            'df0dcc250c2b18d9fd27c5581ef33c7c',
-            lambda d: d['data']['user']['edge_web_discover_media'],
-            lambda n: Post(self.context, n),
-            query_referer='https://www.instagram.com/explore/',
-        )
+        return browserpages.grid(self.context, '/explore/')
 
     def get_hashtag_posts(self, hashtag: str) -> Iterator[Post]:
         """Get Posts associated with a #hashtag.
@@ -1247,7 +1172,7 @@ class Instaloader:
         :param hashtag: Hashtag to download, as instance of :class:`Hashtag`, or string without leading '#'
         :param max_count: Maximum count of pictures to download
         :param post_filter: function(post), which returns True if given picture should be downloaded
-        :param fast_update: If true, abort when first already-downloaded picture is encountered
+        :param fast_update: Compatibility flag; existing media files are skipped without stopping iteration.
         :param profile_pic: not :option:`--no-profile-pic`.
         :param posts: not :option:`--no-posts`.
 
@@ -1288,13 +1213,14 @@ class Instaloader:
         if latest_stamps is not None:
             last_scraped = latest_stamps.get_last_tagged_timestamp(profile.username)
             posts_takewhile = lambda p: p.date_local > last_scraped
+        errors_before = len(self.context.error_log)
         tagged_posts = profile.get_tagged_posts()
         self.posts_download_loop(tagged_posts,
                                  target if target
                                  else (Path(_PostPathFormatter.sanitize_path(profile.username, self.sanitize_paths)) /
                                        _PostPathFormatter.sanitize_path(':tagged', self.sanitize_paths)),
                                  fast_update, post_filter, takewhile=posts_takewhile)
-        if latest_stamps is not None and tagged_posts.first_item is not None:
+        if latest_stamps is not None and len(self.context.error_log) == errors_before and tagged_posts.first_item is not None:
             latest_stamps.set_last_tagged_timestamp(profile.username, tagged_posts.first_item.date_local)
 
     def download_reels(self, profile: Profile, fast_update: bool = False,
@@ -1310,6 +1236,7 @@ class Instaloader:
         if latest_stamps is not None:
             last_scraped = latest_stamps.get_last_reels_timestamp(profile.username)
             posts_takewhile = lambda p: p.date_local > last_scraped
+        errors_before = len(self.context.error_log)
         reels = profile.get_reels()
         self.posts_download_loop(
             reels,
@@ -1320,7 +1247,7 @@ class Instaloader:
             takewhile=posts_takewhile,
             possibly_pinned=3,
         )
-        if latest_stamps is not None and reels.first_item is not None:
+        if latest_stamps is not None and len(self.context.error_log) == errors_before and reels.first_item is not None:
             latest_stamps.set_last_reels_timestamp(profile.username, reels.first_item.date_local)
 
     def download_igtv(self, profile: Profile, fast_update: bool = False,
@@ -1337,10 +1264,11 @@ class Instaloader:
         if latest_stamps is not None:
             last_scraped = latest_stamps.get_last_igtv_timestamp(profile.username)
             posts_takewhile = lambda p: p.date_local > last_scraped
+        errors_before = len(self.context.error_log)
         igtv_posts = profile.get_igtv_posts()
         self.posts_download_loop(igtv_posts, profile.username, fast_update, post_filter,
                                  total_count=profile.igtvcount, owner_profile=profile, takewhile=posts_takewhile)
-        if latest_stamps is not None and igtv_posts.first_item is not None:
+        if latest_stamps is not None and len(self.context.error_log) == errors_before and igtv_posts.first_item is not None:
             latest_stamps.set_last_igtv_timestamp(profile.username, igtv_posts.first_item.date_local)
 
     def _get_id_filename(self, profile_name: str) -> str:
@@ -1378,6 +1306,56 @@ class Instaloader:
             text_file.write(str(profile.userid) + "\n")
             self.context.log("Stored ID {0} for profile {1}.".format(profile.userid, profile.username))
 
+    def _archived_posts(self, profile_name: str, profile_id: int) -> Iterator[tuple[str, str]]:
+        directory = Path(self._get_id_filename(profile_name)).parent
+        seen = set()
+        paths = deque(sorted(directory.glob('*.json*')))
+        from_end = True
+        while paths:
+            path = paths.pop() if from_end else paths.popleft()
+            from_end = not from_end
+            if not path.name.endswith(('.json', '.json.xz')) or not path.is_file():
+                continue
+            try:
+                with (lzma.open(path, 'rb') if path.suffix == '.xz' else path.open('rb')) as source:
+                    raw = source.read(4 * 1024 * 1024 + 1)
+                if len(raw) > 4 * 1024 * 1024:
+                    continue
+                data = json.loads(raw)
+                if data['instaloader']['node_type'] != 'Post':
+                    continue
+                node = data['node']
+                user = node.get('owner') or node.get('user')
+                code = node.get('shortcode') or node.get('code')
+                if (isinstance(user, dict) and str(user.get('pk') or user.get('id')) == str(profile_id)
+                        and isinstance(code, str) and re.fullmatch(browserpages.CODE, code) and code not in seen):
+                    seen.add(code)
+                    yield code, browserpages.identifier(node)
+            except (OSError, EOFError, lzma.LZMAError, ValueError, AttributeError, KeyError, TypeError):
+                continue
+
+    def _recover_profile(self, old_name: str, profile_id: int) -> Profile:
+        def verify(name):
+            profile = Profile.from_username(self.context, name)
+            if profile.userid != profile_id:
+                raise BadResponseException(f'Profile {name} does not match stored ID {profile_id}; archive unchanged.')
+            return profile
+
+        cached = self.context.profile_id_cache.get(profile_id)
+        if cached and cached.username != old_name.lower():
+            with suppress(browserpages.PageIdentityUnavailable, ProfileNotExistsException):
+                return verify(cached.username)
+        checked = 0
+        candidates = islice(self._archived_posts(old_name, profile_id), 10)
+        for checked, (code, media_id) in enumerate(candidates, 1):
+            self.context.log(f'{old_name}: checking archived post {checked} ({code}).')
+            with suppress(browserpages.PageIdentityUnavailable, ProfileNotExistsException):
+                name = browserpages.archived_post_owner(self.context, code, profile_id, media_id)
+                if name:
+                    return verify(name)
+        raise BadResponseException(f'Could not confirm a current username for {old_name} (stored ID {profile_id}) '
+                                   f'after checking {checked} archived post(s); archive unchanged.')
+
     def check_profile_id(self, profile_name: str, latest_stamps: Optional[LatestStamps] = None) -> Profile:
         """
         Consult locally stored ID of profile with given name, check whether ID matches and whether name
@@ -1395,7 +1373,7 @@ class Instaloader:
         profile_name_not_exists_err = None
         try:
             profile = Profile.from_username(self.context, profile_name)
-        except ProfileNotExistsException as err:
+        except (ProfileNotExistsException, browserpages.PageIdentityUnavailable) as err:
             profile_name_not_exists_err = err
         if latest_stamps is None:
             profile_id = self.load_profile_id(profile_name)
@@ -1410,27 +1388,21 @@ class Instaloader:
                 else:
                     self.context.log("Trying to find profile {0} using its unique ID {1}.".format(profile_name,
                                                                                                   profile_id))
-                profile_from_id = Profile.from_id(self.context, profile_id)
+                profile_from_id = self._recover_profile(profile_name, profile_id)
                 newname = profile_from_id.username
-                if profile_name == newname:
-                    self.context.error(
-                        f"Warning: Profile {profile_name} could not be retrieved by its name, but by its ID.")
+                if profile_name.lower() == newname:
                     return profile_from_id
-                self.context.error("Profile {0} has changed its name to {1}.".format(profile_name, newname))
                 if latest_stamps is None:
-                    if ((format_string_contains_key(self.dirname_pattern, 'profile') or
-                         format_string_contains_key(self.dirname_pattern, 'target'))):
-                        os.rename(self.dirname_pattern.format(profile=profile_name.lower(),
-                                                              target=profile_name.lower()),
-                                  self.dirname_pattern.format(profile=newname.lower(),
-                                                              target=newname.lower()))
-                    else:
-                        os.rename('{0}/{1}_id'.format(self.dirname_pattern.format(), profile_name.lower()),
-                                  '{0}/{1}_id'.format(self.dirname_pattern.format(), newname.lower()))
+                    source, dest = (Path(self._get_id_filename(name)) for name in (profile_name, newname))
+                    if source.name == 'id':
+                        source, dest = source.parent, dest.parent
+                    if os.path.lexists(dest):
+                        raise BadResponseException(f'{dest} already exists; refusing to overwrite the archive.')
+                    source.rename(dest)
                 else:
                     latest_stamps.rename_profile(profile_name, newname)
+                self.context.log(f'Profile {profile_name} has changed its name to {newname} (ID {profile_id}).')
                 return profile_from_id
-            # profile exists and profile id matches saved id
             return profile
         if profile is not None:
             if latest_stamps is None:
@@ -1450,7 +1422,7 @@ class Instaloader:
                           stories: bool = False,
                           fast_update: bool = False,
                           post_filter: Optional[Callable[[Post], bool]] = None,
-                          storyitem_filter: Optional[Callable[[Post], bool]] = None,
+                          storyitem_filter: Optional[Callable[[StoryItem], bool]] = None,
                           raise_errors: bool = False,
                           latest_stamps: Optional[LatestStamps] = None,
                           max_count: Optional[int] = None,
@@ -1493,81 +1465,67 @@ class Instaloader:
         def _error_raiser(_str):
             yield
 
-        # error_handler type is Callable[[Optional[str]], ContextManager[None]] (not supported with Python 3.5.0..3.5.3)
         error_handler = _error_raiser if raise_errors else self.context.error_catcher
 
         for i, profile in enumerate(profiles, start=1):
             self.context.log("[{0:{w}d}/{1:{w}d}] Downloading profile {2}".format(i, len(profiles), profile.username,
                                                                                   w=len(str(len(profiles)))))
-            with error_handler(profile.username):  # type: ignore # (ignore type for Python 3.5 support)
+            if stories:
+                with self.context.error_catcher('Download stories of {}'.format(profile.username)):
+                    self.download_stories(userids=[profile], fast_update=fast_update, filename_target=None,
+                                          storyitem_filter=storyitem_filter, latest_stamps=latest_stamps)
+            with error_handler(profile.username):
                 profile_name = profile.username
+                if self.save_metadata or profile_pic or posts or tagged or reels or igtv or highlights:
+                    profile._obtain_metadata()
 
-                # Download profile picture
                 if profile_pic:
                     with self.context.error_catcher('Download profile picture of {}'.format(profile_name)):
                         self.download_profilepic_if_new(profile, latest_stamps)
 
-                # Save metadata as JSON if desired.
                 if self.save_metadata:
                     json_filename = os.path.join(self.dirname_pattern.format(profile=profile_name,
                                                                              target=profile_name),
                                                  '{0}_{1}'.format(profile_name, profile.userid))
                     self.save_metadata_json(json_filename, profile)
 
-                # Catch some errors
-                if tagged or igtv or highlights or posts:
-                    if (not self.context.is_logged_in and
-                            profile.is_private):
-                        raise LoginRequiredException("Login required.")
-                    if (self.context.username != profile.username and
-                            profile.is_private and
-                            not profile.followed_by_viewer):
-                        raise PrivateProfileNotFollowedException("Private but not followed.")
+                if posts or tagged or reels or igtv or highlights:
+                    profile.check_viewer_access()
 
-                # Download tagged, if requested
                 if tagged:
                     with self.context.error_catcher('Download tagged of {}'.format(profile_name)):
                         self.download_tagged(profile, fast_update=fast_update, post_filter=post_filter,
                                              latest_stamps=latest_stamps)
 
-                # Download reels, if requested
                 if reels:
                     with self.context.error_catcher('Download reels of {}'.format(profile_name)):
                         self.download_reels(profile, fast_update=fast_update, post_filter=post_filter,
                                            latest_stamps=latest_stamps)
 
-                # Download IGTV, if requested
                 if igtv:
                     with self.context.error_catcher('Download IGTV of {}'.format(profile_name)):
                         self.download_igtv(profile, fast_update=fast_update, post_filter=post_filter,
                                            latest_stamps=latest_stamps)
 
-                # Download highlights, if requested
                 if highlights:
                     with self.context.error_catcher('Download highlights of {}'.format(profile_name)):
                         self.download_highlights(profile, fast_update=fast_update, storyitem_filter=storyitem_filter)
 
-                # Iterate over pictures and download them
                 if posts:
                     self.context.log("Retrieving posts from profile {}.".format(profile_name))
                     posts_takewhile: Optional[Callable[[Post], bool]] = None
                     if latest_stamps is not None:
-                        # pylint:disable=cell-var-from-loop
                         last_scraped = latest_stamps.get_last_post_timestamp(profile_name)
                         posts_takewhile = lambda p: p.date_local > last_scraped
+                    errors_before = len(self.context.error_log)
                     posts_to_download = profile.get_posts()
                     self.posts_download_loop(posts_to_download, profile_name, fast_update, post_filter,
                                              total_count=profile.mediacount, owner_profile=profile,
                                              takewhile=posts_takewhile, possibly_pinned=3, max_count=max_count)
-                    if latest_stamps is not None and posts_to_download.first_item is not None:
+                    if (latest_stamps is not None and len(self.context.error_log) == errors_before
+                            and posts_to_download.first_item is not None):
                         latest_stamps.set_last_post_timestamp(profile_name,
                                                               posts_to_download.first_item.date_local)
-
-        if stories and profiles:
-            with self.context.error_catcher("Download stories"):
-                self.context.log("Downloading stories")
-                self.download_stories(userids=list(profiles), fast_update=fast_update, filename_target=None,
-                                      storyitem_filter=storyitem_filter, latest_stamps=latest_stamps)
 
     def download_profile(self, profile_name: Union[str, Profile],
                          profile_pic: bool = True, profile_pic_only: bool = False,
@@ -1576,72 +1534,13 @@ class Instaloader:
                          download_tagged: bool = False, download_tagged_only: bool = False,
                          post_filter: Optional[Callable[[Post], bool]] = None,
                          storyitem_filter: Optional[Callable[[StoryItem], bool]] = None) -> None:
-        """Download one profile
-
-        .. deprecated:: 4.1
-           Use :meth:`Instaloader.download_profiles`.
-        """
-
-        # Get profile main page json
-        # check if profile does exist or name has changed since last download
-        # and update name and json data if necessary
-        if isinstance(profile_name, str):
-            profile = self.check_profile_id(profile_name.lower())
-        else:
-            profile = profile_name
-
-        profile_name = profile.username
-
-        # Save metadata as JSON if desired.
-        if self.save_metadata is not False:
-            json_filename = '{0}/{1}_{2}'.format(self.dirname_pattern.format(profile=profile_name, target=profile_name),
-                                                 profile_name, profile.userid)
-            self.save_metadata_json(json_filename, profile)
-
-        if self.context.is_logged_in and profile.has_blocked_viewer and not profile.is_private:
-            # raising ProfileNotExistsException invokes "trying again anonymously" logic
-            raise ProfileNotExistsException("Profile {} has blocked you".format(profile_name))
-
-        # Download profile picture
-        if profile_pic or profile_pic_only:
-            with self.context.error_catcher('Download profile picture of {}'.format(profile_name)):
-                self.download_profilepic(profile)
-        if profile_pic_only:
-            return
-
-        # Catch some errors
-        if profile.is_private:
-            if not self.context.is_logged_in:
-                raise LoginRequiredException("profile %s requires login" % profile_name)
-            if not profile.followed_by_viewer and \
-                    self.context.username != profile.username:
-                raise PrivateProfileNotFollowedException("Profile %s: private but not followed." % profile_name)
-        else:
-            if self.context.is_logged_in and not (download_stories or download_stories_only):
-                self.context.log("profile %s could also be downloaded anonymously." % profile_name)
-
-        # Download stories, if requested
-        if download_stories or download_stories_only:
-            if profile.has_viewable_story:
-                with self.context.error_catcher("Download stories of {}".format(profile_name)):
-                    self.download_stories(userids=[profile.userid], filename_target=profile_name,
-                                          fast_update=fast_update, storyitem_filter=storyitem_filter)
-            else:
-                self.context.log("{} does not have any stories.".format(profile_name))
-        if download_stories_only:
-            return
-
-        # Download tagged, if requested
-        if download_tagged or download_tagged_only:
-            with self.context.error_catcher('Download tagged of {}'.format(profile_name)):
-                self.download_tagged(profile, fast_update=fast_update, post_filter=post_filter)
-        if download_tagged_only:
-            return
-
-        # Iterate over pictures and download them
-        self.context.log("Retrieving posts from profile {}.".format(profile_name))
-        self.posts_download_loop(profile.get_posts(), profile_name, fast_update, post_filter,
-                                 total_count=profile.mediacount, owner_profile=profile)
+        profile = self.check_profile_id(profile_name) if isinstance(profile_name, str) else profile_name
+        self.download_profiles({profile}, profile_pic=profile_pic or profile_pic_only,
+                               posts=not (profile_pic_only or download_tagged_only or download_stories_only),
+                               stories=not profile_pic_only and (download_stories or download_stories_only),
+                               tagged=(not (profile_pic_only or download_stories_only) and
+                                       (download_tagged or download_tagged_only)),
+                               fast_update=fast_update, post_filter=post_filter, storyitem_filter=storyitem_filter)
 
     def interactive_login(self, username: str) -> None:
         """Logs in and internally stores session, asking user for password interactively.

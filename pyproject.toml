@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "instaloader-camoufox"
+dynamic = ["version"]
+description = "Source-checkout Camoufox fork of Instaloader"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.13"
+dependencies = ["requests>=2.25", "camoufox==0.5.9", "playwright==1.62.0"]
+
+[project.optional-dependencies]
+browser_cookie3 = ["browser-cookie3>=0.19.1"]
+dev = ["mypy", "pylint", "types-requests"]
+
+[project.scripts]
+instaloader = "instaloader.__main__:main"
+
+[tool.setuptools]
+packages = ["instaloader"]
+
+[tool.setuptools.dynamic]
+version = {attr = "instaloader.__version__"}
+
+[tool.setuptools.package-data]
+instaloader = ["py.typed"]
