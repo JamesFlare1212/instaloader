@@ -698,7 +698,6 @@ class Profile:
         assert "username" in node
         assert "id" in node or "pk" in node
         self._context = context
-        self._has_public_story: Optional[bool] = None
         self._node = node
         self._has_full_metadata = False
         self._browser_links: List[str] = []
@@ -1219,7 +1218,6 @@ class Story:
         self._node = node
         self._unique_id: Optional[str] = None
         self._owner_profile: Optional[Profile] = None
-        self._iphone_struct_: Optional[Dict[str, Any]] = None
 
     def __repr__(self):
         return '<Story by {} changed {:%Y-%m-%d_%H-%M-%S_UTC}>'.format(self.owner_username, self.latest_media_utc)
@@ -1321,7 +1319,6 @@ class Highlight(Story):
         super().__init__(context, node)
         self._owner_profile = owner
         self._items: Optional[List[Dict[str, Any]]] = None
-        self._iphone_struct_: Optional[Dict[str, Any]] = None
 
     def __repr__(self):
         return '<Highlight by {}: {}>'.format(self.owner_username, self.title)
