@@ -285,8 +285,8 @@ class InstaloaderContext:
         ``_retry_on_connection_error``.
 
         :raises QueryReturnedNotFoundException: When the server responds with a 404.
-        :raises QueryReturnedForbiddenException: When the server responds with a 403.
-        :raises ConnectionException: When download failed.
+        :raises AbortDownloadException: When access is refused or a configured fatal status is returned.
+        :raises BadResponseException: When the response is incomplete or not media.
 
         .. versionadded:: 4.2.1
 
@@ -301,17 +301,13 @@ class InstaloaderContext:
     def get_and_write_raw(self, url: str, filename: str) -> None:
         """Downloads and writes raw data from the current browser session into a file.
 
-        :raises QueryReturnedNotFoundException: When the server responds with a 404.
-        :raises QueryReturnedForbiddenException: When the server responds with a 403.
-        :raises ConnectionException: When download repeatedly failed."""
+        Uses the same response checks as :meth:`get_raw`."""
         self.write_raw(self.get_raw(url), filename)
 
     def head(self, url: str, allow_redirects: bool = False) -> requests.Response:
         """HEAD a URL in the current browser session.
 
-        :raises QueryReturnedNotFoundException: When the server responds with a 404.
-        :raises QueryReturnedForbiddenException: When the server responds with a 403.
-        :raises ConnectionException: When request failed.
+        Uses the same response checks as :meth:`get_raw`.
 
         .. versionadded:: 4.7.6
         """

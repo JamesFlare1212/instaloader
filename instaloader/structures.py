@@ -1193,9 +1193,7 @@ class Story:
     With a logged-in :class:`Instaloader` instance `L`, you may download all your visible user stories with::
 
        for story in L.get_stories():
-           # story is a Story object
            for item in story.get_items():
-               # item is a StoryItem object
                L.download_storyitem(item, ':stories')
 
     This class implements == and is hashable.
@@ -1294,9 +1292,7 @@ class Highlight(Story):
     USER with::
 
        for highlight in L.get_highlights(USER):
-           # highlight is a Highlight object
            for item in highlight.get_items():
-               # item is a StoryItem object
                L.download_storyitem(item, '{}/{}'.format(highlight.owner_username, highlight.title))
 
     This class implements == and is hashable.

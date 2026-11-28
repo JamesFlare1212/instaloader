@@ -36,11 +36,8 @@ T = TypeVar('T')
 
 class NodeIterator(Iterator[T]):
     """
-    Iterate the nodes within edges in a GraphQL pagination. Instances of this class are returned by many (but not all)
-    of Instaloader's :class:`Post`-returning functions (such as :meth:`Profile.get_posts` etc.).
-
-    What makes this iterator special is its ability to freeze/store its current state, e.g. to interrupt an iteration,
-    and later thaw/resume from where it left off.
+    Iterate a snapshot of nodes collected from a browser page, as returned by :meth:`Profile.get_posts`
+    and other collections. Save the iterator state to resume an interrupted download.
 
     You can freeze a NodeIterator with :meth:`NodeIterator.freeze`::
 
@@ -59,11 +56,8 @@ class NodeIterator(Iterator[T]):
     (an appropriate method to load and save the :class:`FrozenNodeIterator` is e.g.
     :func:`load_structure_from_file` and :func:`save_structure_to_file`.)
 
-    A :class:`FrozenNodeIterator` can only be thawn with a matching NodeIterator, i.e. a NodeIterator instance that has
-    been constructed with the same parameters as the instance that is represented by the :class:`FrozenNodeIterator` in
-    question. This is to ensure that an iteration cannot be resumed in a wrong, unmatching loop. As a quick way to
-    distinguish iterators that are saved e.g. in files, there is the :attr:`NodeIterator.magic` string: Two
-    NodeIterators are matching if and only if they have the same magic.
+    Use :attr:`NodeIterator.magic` to locate a resume file. :meth:`NodeIterator.thaw` checks that the
+    stored parameters and session username match the new iterator before restoring it.
 
     See also :func:`resumable_iteration` for a high-level context manager that handles a resumable iteration.
 

@@ -81,11 +81,6 @@ def _requires_login(func: Callable) -> Callable:
 def _retry_on_connection_error(func: Callable) -> Callable:
     """Decorator to retry the function max_connection_attempts number of times.
 
-    This is to decorate functions that do network requests that may fail. Note that
-    :meth:`.get_json`, :meth:`.get_iphone_json`, :meth:`.graphql_query` and :meth:`.graphql_node_list` already have
-    their own logic for retrying, hence functions that only use these for network access must not be decorated with this
-    decorator.
-
     .. versionchanged:: 4.16
        Decorated functions no longer need to accept an ``_attempt`` keyword argument.
     """
