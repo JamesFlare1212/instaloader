@@ -99,8 +99,3 @@ Disclaimer
    :start-after: disclaimer-start
    :end-before: disclaimer-end
 
-..
-   * :ref:`genindex`
-   * :ref:`modindex`
-   * :ref:`search`
-

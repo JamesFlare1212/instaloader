@@ -20,14 +20,20 @@ Start with getting an instance of :class:`Instaloader`::
 
     import instaloader
 
-    # Get instance
     L = instaloader.Instaloader()
 
-    # Optionally, login or load session
-    L.login(USER, PASSWORD)        # (login)
-    L.interactive_login(USER)      # (ask password on terminal)
-    L.load_session_from_file(USER) # (load session created w/
-                                   #  `instaloader -l USERNAME`)
+For authenticated access, choose one of these methods: supply credentials,
+enter the password when prompted, or load a session saved by the CLI::
+
+    L.login(USER, PASSWORD)
+
+::
+
+    L.interactive_login(USER)
+
+::
+
+    L.load_session_from_file(USER)
 
 :mod:`instaloader` provides the :class:`Post` structure, which represents a
 picture, video or sidecar (set of multiple pictures/videos) posted in a user's
@@ -35,7 +41,6 @@ profile. :class:`Instaloader` provides methods to iterate over Posts from a
 certain source::
 
     for post in instaloader.Hashtag.from_name(L.context, 'cat').get_posts():
-        # post is an instance of instaloader.Post
         L.download_post(post, target='#cat')
 
 :class:`Post` instances can be created with:

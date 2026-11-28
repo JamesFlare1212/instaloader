@@ -18,7 +18,6 @@ def get_cookiefile():
     if default_cookiefile:
         cookiefiles = glob(expanduser(default_cookiefile))
     else:
-        # Check Firefox 147+ XDG path, then legacy
         cookiefiles = glob(expanduser("~/.config/mozilla/firefox/*/cookies.sqlite")) or \
                       glob(expanduser("~/.mozilla/firefox/*/cookies.sqlite"))
     if not cookiefiles:

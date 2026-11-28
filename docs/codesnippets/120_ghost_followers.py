@@ -5,7 +5,6 @@ L = instaloader.Instaloader()
 USER = "your_account"
 PROFILE = USER
 
-# Load session previously saved with `instaloader -l USERNAME`:
 L.load_session_from_file(USER)
 
 profile = instaloader.Profile.from_username(L.context, PROFILE)

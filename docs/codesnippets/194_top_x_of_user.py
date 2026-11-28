@@ -3,8 +3,8 @@ from math import ceil
 
 from instaloader import Instaloader, Profile
 
-PROFILE = ...        # profile to download from
-X_percentage = 10    # percentage of posts that should be downloaded
+PROFILE = ...
+X_percentage = 10
 
 L = Instaloader()
 

@@ -17,13 +17,6 @@ with the Instaloader command line interface.
 The scripts presented here can be downloaded from our source tree:
 `instaloader/docs/codesnippets/ <https://github.com/instaloader/instaloader/tree/master/docs/codesnippets>`__
 
-.. For each code snippet:
-   - title
-   - brief description of what it does / motivation / how it works
-   - code, or link to code
-   - link to discussion issue
-   - link used methods
-
 Download Posts in a Specific Period
 -----------------------------------
 
