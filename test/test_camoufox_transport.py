@@ -39,6 +39,11 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.server.posts.append(self.path)
+        if self.path in self.server.post_redirects:
+            self.reply(b'', status=self.server.post_redirects[self.path],
+                       headers=[('Location', f'http://localhost:{self.server.server_port}/offsite')]); return
+        if self.path in self.server.restricted_paths:
+            self.reply(b'Restricted', status=429); return
         if self.path == '/form-login':
             self.reply(b'', status=303, headers=[('Location', '/accounts/login/two_factor/')])
         elif self.path == '/form-code':
@@ -60,12 +65,17 @@ class Fixture(BaseHTTPRequestHandler):
         group = {'id': '7', 'user': USER, 'items': [item]}
         records = []
         html = ''
+        if path in self.server.restricted_paths:
+            self.reply(b'Restricted', status=429); return
         if path == '/accounts/edit/':
+            if self.server.editor_redirect:
+                self.reply(b'<script>setTimeout(() => location.assign("/challenge/"), 100)</script>'); return
             if 'sessionid=restricted' in cookie:
                 self.reply(b'Verification required', status=429); return
             if 'sessionid=fixture' not in cookie:
                 self.reply(b'', status=302, headers=[('Location', '/accounts/login/')]); return
-            self.reply(b'<nav><a href="/fixture/">Profile</a></nav><main></main>'); return
+            headers = [('Set-Cookie', 'sessionid=rotated; Path=/; HttpOnly')] if self.server.rotate else []
+            self.reply(b'<nav><a href="/fixture/">Profile</a></nav><main></main>', headers=headers); return
         elif path == '/accounts/login/':
             action = origin.replace('127.0.0.1', 'localhost') + '/offsite' if self.server.offsite_form else '/form-login'
             html = f'<form action="{action}" method="post"><input name="username"><input name="password" type="password"><button>Log in</button></form>'
@@ -173,7 +183,9 @@ class BrowserPagesTest(unittest.TestCase):
         self.server.transfers = []
         self.server.media_headers = []
         self.server.posts = []
-        self.server.offsite_form = False
+        self.server.offsite_form = self.server.editor_redirect = self.server.rotate = False
+        self.server.post_redirects = {}
+        self.server.restricted_paths = set()
         cookie = requests.cookies.create_cookie('sessionid', 'fixture', domain='127.0.0.1')
         cookie.domain_specified = False
         self.ctx._session.cookies.set_cookie(cookie)
@@ -303,6 +315,56 @@ class BrowserPagesTest(unittest.TestCase):
         with self.assertRaises(LoginException):
             self.loader.login('demo', 'fixture-only')
         self.assertFalse(self.server.posts)
+
+    def test_native_redirects_never_replay_credential_posts(self):
+        for path, status in [('/form-login', 307), ('/form-code', 308)]:
+            with self.subTest(path=path, status=status):
+                self.server.posts.clear()
+                self.server.post_redirects = {path: status}
+                if path == '/form-code':
+                    with self.assertRaises(TwoFactorAuthRequiredException):
+                        self.loader.login('demo', 'fixture-only')
+                with self.assertRaises(LoginException) as err:
+                    if path == '/form-code':
+                        self.loader.two_factor_login('123456')
+                    else:
+                        self.loader.login('demo', 'fixture-only')
+                self.assertNotIsInstance(err.exception, TwoFactorAuthRequiredException)
+                self.assertEqual(self.server.posts, ['/form-login', '/form-code'] if path == '/form-code' else [path])
+                self.assertNotIn('/offsite', [p for p, _ in self.server.seen])
+
+    def test_restriction_after_password_and_code_stops_login(self):
+        for path in ('/accounts/login/two_factor/', '/form-code'):
+            with self.subTest(path=path):
+                self.server.restricted_paths = {path}
+                if path == '/form-code':
+                    with self.assertRaises(TwoFactorAuthRequiredException):
+                        self.loader.login('demo', 'fixture-only')
+                with self.assertRaises(LoginException) as err:
+                    if path == '/form-code':
+                        self.loader.two_factor_login('123456')
+                    else:
+                        self.loader.login('demo', 'fixture-only')
+                self.assertNotIsInstance(err.exception, TwoFactorAuthRequiredException)
+
+    def test_delayed_editor_challenge_and_cookie_rotation(self):
+        self.server.editor_redirect = True
+        with self.assertRaises(LoginException):
+            self.loader.test_login()
+        self.server.editor_redirect = False
+        self.server.rotate = True
+        self.assertEqual(self.loader.test_login(), 'fixture')
+        self.assertEqual(self.loader.save_session()['sessionid'], 'rotated')
+        with self.ctx.get_raw(self.origin + '/asset.jpg') as image:
+            self.assertEqual(image.status_code, 200)
+        self.assertEqual(self.server.transfers[-1][-1], 'sessionid=rotated')
+
+    def test_imported_sqlite_integer_secure_accepted_by_firefox(self):
+        self.ctx._session.cookies.set('extra', 'fixture', secure=1)
+        cookie = requests.cookies.create_cookie('secure_cookie', 'value', domain='127.0.0.1', secure=1)
+        cookie.domain_specified = False
+        self.ctx._session.cookies.set_cookie(cookie)
+        self.assertEqual(self.loader.test_login(), 'fixture')
 
     def test_login_and_access_gates(self):
         self.assertEqual(self.loader.test_login(), 'fixture')

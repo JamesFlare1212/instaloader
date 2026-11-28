@@ -25,8 +25,13 @@ Unset the variable to run headless. During an archive run the loader reuses a
 content tab and a media tab in the same account's browser context rather than
 opening a window per item. Camoufox may display them as separate windows. The content tab returns
 to a blank page between visits so the previous page does not keep running.
-Changing session or connection settings can replace a tab; login and identity
-checks have their own temporary windows. Closing the loader closes its tabs.
+Changing session or connection settings can replace a tab. Password and 2FA
+entry use a temporary Camoufox process with automatic HTTP redirects disabled.
+Same-origin form redirects that require a fresh GET are followed without the
+password or code; redirects requiring POST replay are refused. If a site flow
+needs unsupported redirects, use a manually authenticated browser session
+rather than retrying. Archive tabs retain normal browser redirect behavior.
+Closing the loader closes its tabs.
 
 Legacy session files are readable. New session files keep the legacy name/value
 record first for backward compatibility and append cookie scope information for
@@ -57,7 +62,8 @@ signed-in username from the page. It returns ``None`` if the username cannot be
 confirmed on a normal page. A verification page, unexpected origin or an
 HTTP 401/403/429 at the editor stops login instead of prompting for credentials
 as if the session had simply expired. It does not retry with the legacy GraphQL login check. This verifies
-account identity, not access to other endpoints.
+account identity, not access to other endpoints. Cookie changes from this check
+are synchronized back into the current session, including rotations and deletions.
 
 The reader never sends hand-built GraphQL queries or calls the mobile API.
 The corresponding low-level API methods reject calls. A redirect away from a

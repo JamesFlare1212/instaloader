@@ -2,6 +2,7 @@
 
 import base64
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
 from http.client import HTTPMessage
@@ -9,7 +10,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from types import SimpleNamespace
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 from uuid import uuid4
 
 import requests
@@ -77,7 +78,7 @@ def _cookies(request):
             domain = ('.' if cookie.domain_specified else '') + domain
         if not cookie.is_expired():
             entry = {'name': cookie.name, 'value': cookie.value or '', 'domain': domain,
-                     'path': cookie.path or '/', 'secure': cookie.secure or not cookie.domain,
+                     'path': cookie.path or '/', 'secure': bool(cookie.secure or not cookie.domain),
                      'httpOnly': cookie.name == 'sessionid' or cookie.has_nonstandard_attr('HttpOnly')
                      or cookie.has_nonstandard_attr('HTTPOnly'),
                      'expires': cookie.expires if cookie.expires is not None else -1}
@@ -112,6 +113,15 @@ def _browser_cookie(cookie):
     return saved
 
 
+def _sync_site_cookies(session, cookies):
+    host = urlsplit(browserpages.SITE).hostname
+    domains = {host, 'instagram.com'} if host == 'www.instagram.com' else {host}
+    for cookie in list(session.cookies):
+        if not cookie.domain or cookie.domain.lstrip('.') in domains:
+            session.cookies.clear(cookie.domain, cookie.path, cookie.name)
+    session.cookies.update(cookie_jar_from_browser(cookies))
+
+
 def _account_origin(url):
     site = urlsplit(browserpages.SITE)
     actual = urlsplit(url)
@@ -134,11 +144,13 @@ def _check_login_form(field):
         if (location.origin !== new URL(site).origin) return false;
         const form = el.form;
         if (!form) return true;
-        const actions = [form.action, ...Array.from(form.elements)
-            .filter(control => control.hasAttribute('formaction')).map(control => control.formAction)];
-        return actions.every(action => new URL(action, location.href).origin === location.origin);
+        const controls = Array.from(form.elements);
+        const actions = [form.action, ...controls.filter(c => c.hasAttribute('formaction')).map(c => c.formAction)];
+        const methods = [form.method, ...controls.filter(c => c.hasAttribute('formmethod')).map(c => c.formMethod)];
+        return actions.every(action => new URL(action, location.href).origin === location.origin) &&
+               methods.every(method => method.toLowerCase() === 'post');
     }''', browserpages.SITE):
-        raise LoginException('Refusing credentials for a cross-origin login form.')
+        raise LoginException('Refusing credentials for an unsafe login form.')
 
 
 def _media_url(url):
@@ -162,6 +174,90 @@ def _proxy(url):
     if value.username is not None:
         result.update(username=unquote(value.username), password=unquote(value.password or ''))
     return result
+
+
+class _AccountGuard:
+    def __init__(self, page, *, credential_entry=False):
+        self.page = page
+        self.blocked = False
+        self.redirect = None
+        self.credential_entry = credential_entry
+        page.on('response', self.observe)
+        page.on('framenavigated', self.navigated)
+        if credential_entry:
+            page.context.route('**/*', self.route)
+
+    def route(self, route):
+        req = route.request
+        sensitive = req.is_navigation_request() or req.method not in ('GET', 'HEAD', 'OPTIONS')
+        if not _account_origin(req.url) and sensitive:
+            self.blocked = True
+            route.abort()
+        else:
+            route.continue_()
+
+    def navigated(self, frame):
+        if frame == self.page.main_frame and urlsplit(frame.url).scheme in ('http', 'https'):
+            try:
+                _check_account_url(frame.url)
+            except LoginException:
+                self.blocked = True
+
+    def observe(self, response):
+        req = response.request
+        if not _account_origin(response.url) or req.resource_type not in ('document', 'xhr', 'fetch'):
+            return
+        if response.status >= 400:
+            self.blocked = True
+        elif self.credential_entry and response.status in (301, 302, 303, 307, 308):
+            location = response.headers.get('location')
+            target = urljoin(response.url, location) if location else ''
+            safe_get = req.method == 'GET' or (req.method == 'POST' and response.status in (301, 302, 303))
+            if not _account_origin(target) or not safe_get:
+                self.blocked = True
+            elif req.is_navigation_request() and req.frame == self.page.main_frame:
+                self.redirect = target
+
+    def check(self):
+        if self.blocked:
+            raise LoginException('Account request restricted or unsafe redirect; stopping.')
+
+    def goto(self, url, millis):
+        for _ in range(5):
+            self.check()
+            _check_account_url(url)
+            self.redirect = None
+            try:
+                response = self.page.goto(url, wait_until='domcontentloaded', timeout=millis)
+            except BrowserError:
+                self.check()
+                if not self.redirect:
+                    raise
+            else:
+                self.check()
+                if not self.redirect:
+                    _check_account_response(response, self.page)
+                    if not response.ok:
+                        raise LoginException('Unsuccessful account page response.')
+                    return
+            url = self.redirect
+        raise LoginException('Too many redirects in account navigation.')
+
+    def username(self, millis):
+        self.goto(_PROFILE_EDITOR, millis)
+        try:
+            result = self.page.wait_for_function(_EDITOR_USERNAME, arg=_PROFILE_EDITOR, timeout=min(millis, 10000))
+            name = result.json_value()['username']
+        except BrowserTimeout:
+            name = None
+        self.check()
+        _check_account_url(self.page.url)
+        path = urlsplit(self.page.url).path.rstrip('/')
+        if path == '/accounts/login':
+            return None
+        if path != urlsplit(_PROFILE_EDITOR).path.rstrip('/'):
+            raise LoginException('Browser left the profile editor; stopping.')
+        return name
 
 
 class _ResponseBody:
@@ -238,7 +334,9 @@ class CamoufoxTransport:
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='instaloader-firefox')
         self._stack = ExitStack()
         self._browser = None
-        self._login_context = None
+        self._pw = None
+        self._login_stack = ExitStack()
+        self._login_guard = None
         self._tabs = _SessionTabs()
         self._document_path = '/.instaloader-' + uuid4().hex
 
@@ -257,22 +355,26 @@ class CamoufoxTransport:
                 self._worker.shutdown()
                 self._worker = None
 
+    def _launch(self, *, credentials=False):
+        try:
+            binary = Path(launch_path()).resolve(strict=True)
+            if self._pw is None:
+                self._pw = self._stack.enter_context(sync_playwright())
+                self._stack.callback(self._login_stack.close)
+            env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('CAMOU_CONFIG', 'CAMOU_PREFS'))}
+            prefs = {'network.http.redirection-limit': 0} if credentials else {}
+            return self._pw.firefox.launch(executable_path=binary, env=env, firefox_user_prefs=prefs,
+                                           headless=env.get('INSTALOADER_CAMOUFOX_HEADED') != '1')
+        except Exception as err:
+            raise requests.ConnectionError('Cannot launch Camoufox. Install its system dependencies and run '
+                                           '`python -m camoufox fetch`.') from err
+
     def _get_browser(self):
         if self._browser is None or not self._browser.is_connected():
-            self._stack.close()
-            self._login_context = None
-            try:
-                binary = Path(launch_path()).resolve(strict=True)
-                pw = self._stack.enter_context(sync_playwright())
-                env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('CAMOU_CONFIG', 'CAMOU_PREFS'))}
-                headless = env.get('INSTALOADER_CAMOUFOX_HEADED') != '1'
-                self._browser = pw.firefox.launch(executable_path=binary, env=env, headless=headless)
-                self._stack.callback(self._browser.close)
-                self._stack.callback(self._tabs.close)
-            except Exception as err:
-                self._stack.close()
-                raise requests.ConnectionError('Cannot launch Camoufox. Install its system dependencies and run '
-                                               '`python -m camoufox fetch`.') from err
+            self._tabs.close()
+            self._browser = self._launch()
+            self._stack.callback(self._browser.close)
+            self._stack.callback(self._tabs.close)
         return self._browser
 
     def _session_tab(self, session, user_agent, verify, proxy, *, media=False):
@@ -299,12 +401,7 @@ class CamoufoxTransport:
                                                 fatal_codes, panel)
                 page.goto('about:blank', wait_until='commit', timeout=int(timeout * 1000))
             # Keep the public session jar in sync with the browser that served this page.
-            host = urlsplit(request.url).hostname
-            domains = {host, 'instagram.com'} if host == 'www.instagram.com' else {host}
-            for cookie in list(session.cookies):
-                if not cookie.domain or cookie.domain.lstrip('.') in domains:
-                    session.cookies.clear(cookie.domain, cookie.path, cookie.name)
-            session.cookies.update(cookie_jar_from_browser(self._tabs.context.cookies()))
+            _sync_site_cookies(session, self._tabs.context.cookies())
             updated = session.prepare_request(requests.Request('GET', request.url))
             self._tabs.key = (session, list(_cookies(updated)), proxy, settings['verify'], user_agent)
             return result
@@ -315,61 +412,69 @@ class CamoufoxTransport:
             raise BadResponseException('Could not read the requested browser page.') from err
 
     def sign_in(self, username, password=None, code=None, timeout=300):
+        def reset():
+            self._login_guard = None
+            self._login_stack.close()
+
         def run():
-            if code is None:
-                if self._login_context:
-                    self._login_context.close()
-                self._login_context = self._get_browser().new_context(locale='en-US')
-            elif self._login_context is None:
-                raise LoginException('No two-factor login in progress.')
-            ctx = self._login_context
+            millis = min(int(timeout * 1000), 30000) if timeout else 30000
+            pending = 'input[autocomplete=one-time-code], input[name=verificationCode]'
             try:
                 if code is None:
+                    reset()
+                    browser = self._login_stack.enter_context(closing(self._launch(credentials=True)))
+                    ctx = self._login_stack.enter_context(closing(browser.new_context(locale='en-US',
+                                                                                      service_workers='block')))
                     page = ctx.new_page()
-                    page.set_default_timeout(min(timeout * 1000, 30000))
-                    response = page.goto(browserpages.SITE + '/accounts/login/', wait_until='domcontentloaded')
-                    _check_account_response(response, page)
-                    if not response.ok or urlsplit(page.url).path.rstrip('/') != '/accounts/login':
+                    page.set_default_timeout(millis)
+                    guard = _AccountGuard(page, credential_entry=True)
+                    self._login_guard = guard
+                    guard.goto(browserpages.SITE + '/accounts/login/', millis)
+                    if urlsplit(page.url).path.rstrip('/') != '/accounts/login':
                         raise LoginException('Browser did not display the login form.')
                     account = page.locator('input[autocomplete=username], input[name=username]').first
-                    secret = page.locator('input[type=password]')
+                    field = page.locator('input[type=password]')
                     _check_login_form(account)
-                    _check_login_form(secret)
-                    account.fill(username)
-                    secret.fill(password)
-                    secret.press('Enter')
-                else:
-                    page = ctx.pages[-1]
-                    if not _account_origin(page.url) or not urlsplit(page.url).path.startswith('/accounts/login/'):
-                        raise LoginException('Unexpected verification page.')
-                    field = page.locator('input[autocomplete=one-time-code], input[name=verificationCode]').first
                     _check_login_form(field)
-                    field.fill(code)
-                    field.press('Enter')
-                pending = 'input[autocomplete=one-time-code], input[name=verificationCode]'
-                page.wait_for_function('''field => !location.pathname.startsWith('/accounts/login') ||
-                    (field && (location.pathname.includes('two_factor') || document.querySelector(field)))''',
-                                       arg=pending if code is None else '', timeout=min(timeout * 1000, 30000))
-                _check_account_url(page.url)
-                if code is None and ('two_factor' in page.url or page.locator(pending).count()):
-                    raise TwoFactorAuthRequiredException('Enter the code requested by the browser login form.')
-                if not any(c['name'] == 'sessionid' and c['value'] for c in ctx.cookies([browserpages.SITE])):
+                    guard.check()
+                    account.fill(username)
+                else:
+                    guard = self._login_guard
+                    if guard is None:
+                        raise LoginException('No two-factor login in progress.')
+                    page = guard.page
+                    ctx = page.context
+                    _check_account_url(page.url)
+                    field = page.locator(pending).first
+                guard.check()
+                _check_login_form(field)
+                field.fill(password if code is None else code)
+                field.press('Enter', no_wait_after=True)
+                deadline = time.monotonic() + millis / 1000
+                while time.monotonic() < deadline:
+                    page.wait_for_timeout(100)
+                    guard.check()
+                    if guard.redirect:
+                        guard.goto(guard.redirect, millis)
+                    _check_account_url(page.url)
+                    if code is None and page.locator(pending).first.is_visible():
+                        guard.check()
+                        raise TwoFactorAuthRequiredException('Enter the code requested by the browser login form.')
+                    if any(c['name'] == 'sessionid' and c['value'] for c in ctx.cookies([browserpages.SITE])):
+                        break
+                else:
                     raise LoginException('Browser login was not confirmed.')
-                response = page.goto(_PROFILE_EDITOR, wait_until='domcontentloaded')
-                _check_account_response(response, page)
-                account = page.wait_for_function(_EDITOR_USERNAME, arg=_PROFILE_EDITOR, timeout=10000).json_value()
-                if not account['username']:
+                name = guard.username(millis)
+                if not name:
                     raise LoginException('Browser did not confirm the signed-in username.')
                 cookies = cookie_jar_from_browser(ctx.cookies())
             except TwoFactorAuthRequiredException:
                 raise
             except BaseException:
-                ctx.close()
-                self._login_context = None
+                reset()
                 raise
-            ctx.close()
-            self._login_context = None
-            return account['username'], cookies
+            reset()
+            return name, cookies
 
         try:
             return self._worker.submit(run).result()
@@ -388,26 +493,20 @@ class CamoufoxTransport:
             raise requests.ConnectionError('Camoufox transport has been closed')
         proxy = select_proxy(_PROFILE_EDITOR, settings['proxies'])
         try:
-            return self._worker.submit(self._read_editor, cookies, timeout, request.headers.get('User-Agent'),
-                                       settings['verify'], proxy).result()
+            name, updated = self._worker.submit(self._read_editor, cookies, timeout, request.headers.get('User-Agent'),
+                                                settings['verify'], proxy).result()
+            _sync_site_cookies(session, updated)
+            return name
         except BrowserError as err:
-            raise requests.ConnectionError('Could not read the profile editor in Camoufox') from err
+            raise LoginException('Unable to verify the account page; stopping.') from err
 
     def _read_editor(self, cookies, timeout, user_agent, verify, proxy):
         with closing(self._get_browser().new_context(user_agent=user_agent, ignore_https_errors=not verify,
                                                       proxy=_proxy(proxy), service_workers='block')) as context:
             context.add_cookies(cookies)
-            page = context.new_page()
-            millis = int(timeout * 1000) if timeout else 30000
-            response = page.goto(_PROFILE_EDITOR, wait_until='domcontentloaded', timeout=millis)
-            _check_account_response(response, page)
-            if not response.ok:
-                return None
-            try:
-                result = page.wait_for_function(_EDITOR_USERNAME, arg=_PROFILE_EDITOR, timeout=min(millis, 10000))
-                return result.json_value()['username']
-            except BrowserTimeout:
-                return None
+            guard = _AccountGuard(context.new_page())
+            name = guard.username(int(timeout * 1000) if timeout else 30000)
+            return name, context.cookies()
 
     def send(self, session, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
         if request.method not in ('GET', 'HEAD') or not _media_url(request.url):
