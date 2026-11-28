@@ -213,8 +213,7 @@ class InstaloaderContext:
             self._rate_controller.wait_before_query('other')
             return self._transport.editor_username(self._session, self.request_timeout)
         except (AbortDownloadException, ConnectionException, requests.RequestException) as err:
-            self.error(f"Error when checking if logged in: {err}")
-            return None
+            raise LoginException('Unable to confirm the current session; stopping.') from err
 
     def login(self, user, passwd):
         self.load_session(*self._transport.sign_in(user, password=passwd, timeout=self.request_timeout))

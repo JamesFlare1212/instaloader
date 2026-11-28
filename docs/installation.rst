@@ -28,9 +28,12 @@ to a blank page between visits so the previous page does not keep running.
 Changing session or connection settings can replace a tab. Password and 2FA
 entry use a temporary Camoufox process with automatic HTTP redirects disabled.
 Same-origin form redirects that require a fresh GET are followed without the
-password or code; redirects requiring POST replay are refused. If a site flow
-needs unsupported redirects, use a manually authenticated browser session
-rather than retrying. Archive tabs retain normal browser redirect behavior.
+password or code; redirects requiring POST replay are refused. To advance, the
+browser must complete a POST to the submitted form's declared destination and
+settle on the next step. A pre-existing session cookie, an optimistic UI change
+or an unrelated successful request does not confirm a submission. If a form
+uses an unidentifiable destination or an unsupported flow, import a manually
+authenticated browser session rather than retrying. Archive tabs retain normal browser redirect behavior.
 Closing the loader closes its tabs.
 
 Legacy session files are readable. New session files keep the legacy name/value
@@ -58,10 +61,12 @@ Trust roots are managed by Firefox; ``requests``-style certificate paths and
 client-certificate overrides are not supported.
 
 ``test_login()`` opens the profile editor with the current session and reads the
-signed-in username from the page. It returns ``None`` if the username cannot be
-confirmed on a normal page. A verification page, unexpected origin or an
-HTTP 401/403/429 at the editor stops login instead of prompting for credentials
-as if the session had simply expired. It does not retry with the legacy GraphQL login check. This verifies
+signed-in username after the document has loaded and observed account-page
+navigation, XHR and fetch requests have finished. The result describes that
+observation, not checks the site may schedule later. An absent session or a
+confirmed login page returns ``None``. A restriction or a check that does not
+settle within the timeout stops login rather than prompting for credentials.
+There is no fallback to the legacy GraphQL login check. This verifies
 account identity, not access to other endpoints. Cookie changes from this check
 are synchronized back into the current session, including rotations and deletions.
 
