@@ -118,8 +118,19 @@ class LatestStamps:
         except configparser.Error:
             return ""
 
-    def set_profile_pic(self, profile_name: str, profile_pic: str):
+    def get_profile_pic_file(self, profile_name: str):
+        try:
+            size = self.data.getint(profile_name, 'profile-pic-size')
+            value = self.data.get(profile_name, 'profile-pic-date')
+            date = datetime.fromisoformat(value) if value else None
+            return (date, size) if size > 0 else None
+        except (configparser.Error, ValueError):
+            return None
+
+    def set_profile_pic(self, profile_name: str, profile_pic: str, *, date=None, size=None):
         """Sets filename of profile's last downloaded profile pic."""
         self._ensure_section(profile_name)
         self.data.set(profile_name, self.PROFILE_PIC, profile_pic)
+        self.data.set(profile_name, 'profile-pic-date', date.isoformat() if date is not None else '')
+        self.data.set(profile_name, 'profile-pic-size', str(size or 0))
         self._save()

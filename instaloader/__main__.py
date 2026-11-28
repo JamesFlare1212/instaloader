@@ -11,13 +11,14 @@ from typing import List, Optional
 
 from requests.cookies import RequestsCookieJar
 
-from . import (AbortDownloadException, BadCredentialsException, Instaloader, InstaloaderException,
+from . import (AbortDownloadException, BadCredentialsException, BadResponseException, Instaloader, InstaloaderException,
                InvalidArgumentException, LoginException, Post, Profile, ProfileNotExistsException, StoryItem,
                TwoFactorAuthRequiredException, __version__, load_structure_from_file)
+from . import browserpages
 from .instaloader import (get_default_session_filename, get_default_stamps_filename)
 from .lateststamps import LatestStamps
 try:
-    import browser_cookie3  # type: ignore[import-not-found,import-untyped]
+    import browser_cookie3
     bc3_library = True
 except ImportError:
     bc3_library = False
@@ -73,7 +74,6 @@ def filterstr_to_filterfunc(filter_str: str, item_type: type):
                               filename=input_filename, mode='eval')
 
     def filterfunc(item) -> bool:
-        # pylint:disable=eval-used
         return bool(eval(compiled_filter, {'item': item, 'datetime': datetime.datetime}))
 
     return filterfunc
@@ -223,10 +223,16 @@ def _main(instaloader: Instaloader, targetlist: List[str],
             with instaloader.context.error_catcher(target):
                 if re.match(r"^@[A-Za-z0-9._]+$", target):
                     instaloader.context.log("Retrieving followees of %s..." % target[1:])
-                    profile = Profile.from_username(instaloader.context, target[1:])
-                    for followee in profile.get_followees():
-                        instaloader.save_profile_id(followee)
-                        profiles.add(followee)
+                    for followee in browserpages.followees(instaloader.context, target[1:]):
+                        with instaloader.context.error_catcher(followee.username):
+                            stored = instaloader.load_profile_id(followee.username)
+                            stamped = latest_stamps.get_profile_id(followee.username) if latest_stamps else None
+                            if any(uid not in (None, followee.userid) for uid in (stored, stamped)):
+                                raise BadResponseException('Following dialog and stored profile IDs differ; '
+                                                           'archive unchanged.')
+                            if stored is None:
+                                instaloader.save_profile_id(followee)
+                            profiles.add(followee)
                 elif re.match(r"^#\w+$", target):
                     instaloader.download_hashtag(hashtag=target[1:], max_count=max_count, fast_update=fast_update,
                                                  post_filter=post_filter,
@@ -376,8 +382,8 @@ def main():
     g_cond = parser.add_argument_group("Which Posts to Download")
 
     g_cond.add_argument('-F', '--fast-update', action='store_true',
-                        help='For each target, stop when encountering the first already-downloaded picture. This '
-                             'flag is recommended when you use Instaloader to update your personal Instagram archive.')
+                        help='Compatibility flag: skip existing media files and continue scanning for missing files '
+                             '(also the default).')
     g_cond.add_argument('--latest-stamps', nargs='?', metavar='STAMPSFILE', const=get_default_stamps_filename(),
                         help='Store the timestamps of latest media scraped for each profile. This allows updating '
                              'your personal Instagram archive even if you delete the destination directories. '
@@ -416,8 +422,8 @@ def main():
                               'there is not yet a valid session file.')
 
     g_how = parser.add_argument_group('How to Download')
-    g_how.add_argument('--headless', action='store_true', default=None,
-                       help='Run Camoufox without a visible window, even if INSTALOADER_CAMOUFOX_HEADED=1.')
+    g_how.add_argument('--headless', choices=('true', 'false'),
+                       help='Hide the Camoufox window (true) or show it (false), overriding INSTALOADER_CAMOUFOX_HEADED.')
     g_how.add_argument('--dirname-pattern',
                        help='Name of directory where to store posts. {profile} is replaced by the profile name, '
                             '{target} is replaced by the target you specified, i.e. either :feed, #hashtag or the '
@@ -506,7 +512,7 @@ def main():
         download_stories = args.stories or args.stories_only
 
         loader = Instaloader(sleep=not args.no_sleep, quiet=args.quiet, user_agent=args.user_agent,
-                             headless=args.headless,
+                             headless=None if args.headless is None else args.headless == 'true',
                              dirname_pattern=args.dirname_pattern, filename_pattern=args.filename_pattern,
                              download_pictures=not args.no_pictures,
                              download_videos=not args.no_videos, download_video_thumbnails=not args.no_video_thumbnails,

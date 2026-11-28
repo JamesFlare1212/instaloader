@@ -11,8 +11,7 @@ __version__ = '4.16+camoufox'
 
 from .exceptions import *
 from .instaloader import Instaloader as Instaloader
-from .instaloadercontext import (InstaloaderContext as InstaloaderContext,
-                                 RateController as RateController)
+from .instaloadercontext import InstaloaderContext as InstaloaderContext
 from .lateststamps import LatestStamps as LatestStamps
 from .nodeiterator import (NodeIterator as NodeIterator,
                            FrozenNodeIterator as FrozenNodeIterator,

@@ -28,4 +28,4 @@ python run.py --login YOUR_USERNAME --no-profile-pic --dirname-pattern ".downloa
 python run.py --login YOUR_USERNAME --dirname-pattern ".download/first-post" -- -SHORTCODE
 ```
 
-[使用与限制](docs/usage.md) · [开发、测试与打包](docs/development.md)
+[命令行参数参考](docs/cli.md) · [使用与限制](docs/usage.md) · [开发、测试与打包](docs/development.md)

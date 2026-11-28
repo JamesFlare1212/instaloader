@@ -4,11 +4,9 @@ import pickle
 import random
 import shutil
 import sys
-import textwrap
 import time
 from weakref import WeakKeyDictionary
 from contextlib import contextmanager
-from datetime import datetime, timedelta
 from functools import partial
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
@@ -48,7 +46,6 @@ class InstaloaderContext:
 
     def __init__(self, sleep: bool = True, quiet: bool = False, user_agent: Optional[str] = None,
                  max_connection_attempts: int = 3, request_timeout: float = 300.0,
-                 rate_controller: Optional[Callable[["InstaloaderContext"], "RateController"]] = None,
                  fatal_status_codes: Optional[List[int]] = None,
                  iphone_support: bool = True, *, headless: Optional[bool] = None):
 
@@ -67,13 +64,26 @@ class InstaloaderContext:
 
         self.error_log: List[str] = []
 
-        self._rate_controller = rate_controller(self) if rate_controller is not None else RateController(self)
 
         self.raise_all_errors = False
 
         self.fatal_status_codes = fatal_status_codes or []
 
         self.profile_id_cache: Dict[int, Any] = dict()
+        self._profile_grid = None
+        self.collect_grid_media = False
+        self.use_grid_media = False
+        self.grid_needs_caption = True
+
+    def remember_profile_grid(self, name, userid, view):
+        self._profile_grid = (self._session, name, userid, view)
+
+    def take_profile_grid(self, name, userid):
+        seed = self._profile_grid
+        if seed is not None and seed[:3] == (self._session, name, userid):
+            self._profile_grid = None
+            return seed[3]
+        return None
 
     @contextmanager
     def anonymous_copy(self):
@@ -174,6 +184,7 @@ class InstaloaderContext:
         self._session.close()
         self._session = session
         self.profile_id_cache.clear()
+        self._profile_grid = None
         self.username = username
 
     def save_session_to_file(self, sessionfile):
@@ -206,7 +217,6 @@ class InstaloaderContext:
         if not any(c.name == 'sessionid' and c.value and not c.is_expired() for c in self._session.cookies):
             return None
         try:
-            self._rate_controller.wait_before_query('other')
             return self._transport.editor_username(self._session, self.request_timeout)
         except (AbortDownloadException, ConnectionException, requests.RequestException) as err:
             raise LoginException('Unable to confirm the current session; stopping.') from err
@@ -217,18 +227,30 @@ class InstaloaderContext:
     def two_factor_login(self, two_factor_code):
         self.load_session(*self._transport.sign_in(None, code=two_factor_code, timeout=self.request_timeout))
 
-    def browser_page(self, path, select=None, *, scroll=False, viewer=False, panel=None):
+    def browser_session_guard(self):
+        session, username = self._session, self.username
+
+        def check():
+            if session is not self._session or username != self.username:
+                raise InvalidArgumentException('Cannot continue a browser grid in another session.')
+
+        return check
+
+    def release_collection(self, token):
+        self._transport.release_collection(token)
+
+    def browser_page(self, path, select=None, *, scroll=False, viewer=False, panel=None, collection=None):
         session = self._session
         if self.sleep and session in self._next_page_at:
             remaining = self._next_page_at[session] - time.monotonic()
             if remaining > 0:
                 time.sleep(remaining)
-        self._rate_controller.wait_before_query('other')
-        result = self._transport.visit(session, path, select, scroll, viewer,
-                                       self.request_timeout, self.fatal_status_codes, panel)
-        if self.sleep:
-            self._next_page_at[session] = time.monotonic() + random.triangular(2, 6, 3)
-        return result
+        try:
+            return self._transport.visit(session, path, select, scroll, viewer,
+                                         self.request_timeout, self.fatal_status_codes, panel, collection)
+        finally:
+            if self.sleep:
+                self._next_page_at[session] = time.monotonic() + random.triangular(2, 6, 3)
 
     def do_sleep(self):
         """Pause before retrying a failed media transfer when sleep is enabled."""
@@ -323,127 +345,3 @@ class InstaloaderContext:
         resp = self._session.head(url, allow_redirects=allow_redirects)
         self._raise_for_download_status(resp)
         return resp
-
-
-class RateController:
-    """
-    Class providing request tracking and rate controlling to stay within rate limits.
-
-    It can be overridden to change Instaloader's behavior regarding rate limits, for example to raise a custom
-    exception when the rate limit is hit::
-
-       import instaloader
-
-       class MyRateController(instaloader.RateController):
-           def sleep(self, secs):
-               raise MyCustomException()
-
-       L = instaloader.Instaloader(rate_controller=lambda ctx: MyRateController(ctx))
-    """
-
-    def __init__(self, context: InstaloaderContext):
-        self._context = context
-        self._query_timestamps: Dict[str, List[float]] = dict()
-        self._earliest_next_request_time = 0.0
-        self._iphone_earliest_next_request_time = 0.0
-
-    def sleep(self, secs: float):
-        """Wait given number of seconds."""
-        time.sleep(secs)
-
-    def _dump_query_timestamps(self, current_time: float, failed_query_type: str):
-        windows = [10, 11, 20, 22, 30, 60]
-        self._context.error("Number of requests within last {} minutes grouped by type:"
-                            .format('/'.join(str(w) for w in windows)),
-                            repeat_at_end=False)
-        for query_type, times in self._query_timestamps.items():
-            reqs_in_sliding_window = [sum(t > current_time - w * 60 for t in times) for w in windows]
-            self._context.error(" {} {:>32}: {}".format(
-                "*" if query_type == failed_query_type else " ",
-                query_type,
-                " ".join("{:4}".format(reqs) for reqs in reqs_in_sliding_window)
-            ), repeat_at_end=False)
-
-    def count_per_sliding_window(self, query_type: str) -> int:
-        """Return how many requests of the given type can be done within a sliding window of 11 minutes.
-
-        This is called by :meth:`RateController.query_waittime` and allows to simply customize wait times before queries
-        at query_type granularity. Consider overriding :meth:`RateController.query_waittime` directly if you need more
-        control."""
-        return 75 if query_type == 'other' else 200
-
-    def _reqs_in_sliding_window(self, query_type: Optional[str], current_time: float, window: float) -> List[float]:
-        if query_type is not None:
-            return [t for t in self._query_timestamps[query_type] if t > current_time - window]
-        return [t for kind, times in self._query_timestamps.items() if kind not in ('iphone', 'other')
-                for t in times if t > current_time - window]
-
-    def query_waittime(self, query_type: str, current_time: float, untracked_queries: bool = False) -> float:
-        """Calculate time needed to wait before query can be executed."""
-        history = self._query_timestamps.get(query_type, [])
-        self._query_timestamps[query_type] = [t for t in history if t > current_time - 3600]
-
-        per_type_window = 660
-        recent = self._reqs_in_sliding_window(query_type, current_time, per_type_window)
-        next_request = 0.0
-        if len(recent) >= self.count_per_sliding_window(query_type):
-            next_request = min(recent) + per_type_window + 6
-
-        if query_type not in ('iphone', 'other'):
-            graphql_window = 600
-            graphql = self._reqs_in_sliding_window(None, current_time, graphql_window)
-            if len(graphql) >= 275:
-                next_request = max(next_request, min(graphql) + graphql_window)
-
-        if query_type == 'iphone':
-            iphone_window = 1800
-            iphone = self._reqs_in_sliding_window(query_type, current_time, iphone_window)
-            if untracked_queries or len(iphone) >= 199:
-                deadline = min(iphone) + iphone_window + 18
-                if untracked_queries:
-                    self._iphone_earliest_next_request_time = deadline
-                next_request = max(next_request, deadline)
-        elif untracked_queries:
-            recent = self._reqs_in_sliding_window(query_type, current_time, per_type_window)
-            self._earliest_next_request_time = min(recent) + per_type_window + 6
-
-        deadline = max(next_request, self._earliest_next_request_time, self._iphone_earliest_next_request_time)
-        return max(0.0, deadline - current_time)
-
-    def wait_before_query(self, query_type: str) -> None:
-        """This method is called before a query to Instagram.
-
-        It calls :meth:`RateController.query_waittime` to determine the time needed to wait and then calls
-        :meth:`RateController.sleep` to wait until the request can be made."""
-        waittime = self.query_waittime(query_type, time.monotonic(), False)
-        assert waittime >= 0
-        if waittime > 15:
-            formatted_waittime = ("{} seconds".format(round(waittime)) if waittime <= 666 else
-                                  "{} minutes".format(round(waittime / 60)))
-            self._context.log("\nToo many queries in the last time. Need to wait {}, until {:%H:%M}."
-                              .format(formatted_waittime, datetime.now() + timedelta(seconds=waittime)))
-        if waittime > 0:
-            self.sleep(waittime)
-        self._query_timestamps.setdefault(query_type, []).append(time.monotonic())
-
-    def handle_429(self, query_type: str) -> None:
-        """This method is called to handle a 429 Too Many Requests response.
-
-        It calls :meth:`RateController.query_waittime` to determine the time needed to wait and then calls
-        :meth:`RateController.sleep` to wait until we can repeat the same request."""
-        current_time = time.monotonic()
-        waittime = self.query_waittime(query_type, current_time, True)
-        assert waittime >= 0
-        self._dump_query_timestamps(current_time, query_type)
-        text_for_429 = ("Instagram responded with HTTP error \"429 - Too Many Requests\". Please do not run multiple "
-                        "instances of Instaloader in parallel or within short sequence. Also, do not use any Instagram "
-                        "App while Instaloader is running.")
-        self._context.error(textwrap.fill(text_for_429), repeat_at_end=False)
-        if waittime > 1.5:
-            formatted_waittime = ("{} seconds".format(round(waittime)) if waittime <= 666 else
-                                  "{} minutes".format(round(waittime / 60)))
-            self._context.error("The request will be retried in {}, at {:%H:%M}."
-                                .format(formatted_waittime, datetime.now() + timedelta(seconds=waittime)),
-                                repeat_at_end=False)
-        if waittime > 0:
-            self.sleep(waittime)

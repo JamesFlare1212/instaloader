@@ -63,6 +63,17 @@ class DownloadPaths(unittest.TestCase):
         self.assertEqual(self.loader.download_pic.call_args_list,
                          [call(filename=str(self.base), url='thumbnail', mtime=self.stamp)] * 2)
 
+    def test_fast_update_continues_stories_and_highlights_after_cached_item(self):
+        group = Mock(owner_username='demo', title='Trip', itemcount=2)
+        group.get_items.return_value = ['cached', 'missing']
+        for source, download, args in [('get_stories', self.loader.download_stories, ()),
+                                       ('get_highlights', self.loader.download_highlights, (7,))]:
+            with self.subTest(source=source), patch.object(self.loader, source, return_value=[group]), \
+                 patch.object(self.loader, 'download_highlight_cover'), \
+                 patch.object(self.loader, 'download_storyitem', side_effect=[False, True]) as item:
+                download(*args, fast_update=True, filename_target='target')
+                self.assertEqual(item.call_args_list, [call('cached', 'target'), call('missing', 'target')])
+
     def test_sidecar_short_circuit_requires_all_enabled_files(self):
         post = Mock(typename='GraphSidecar', is_video=False, mediacount=2, date_local=self.stamp)
         post.get_is_videos.return_value = [False, True]
@@ -87,7 +98,8 @@ class DownloadPaths(unittest.TestCase):
 
 class CliContracts(unittest.TestCase):
     def test_headless_flag_overrides_headed_environment(self):
-        for argv, headed, expected in [([], '', True), ([], '1', False), (['--headless'], '1', True)]:
+        for argv, headed, expected in [([], '', True), ([], '1', False),
+                                       (['--headless', 'true'], '1', True), (['--headless', 'false'], '', False)]:
             def check(loader, *_args, **_kwargs):
                 self.assertIs(loader.context._transport.headless, expected)
                 with loader.anonymous_copy() as copy:

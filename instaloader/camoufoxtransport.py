@@ -471,25 +471,54 @@ class _ResponseBody:
         self.close()
 
 
+class _CollectionPage(ExitStack):
+    def __init__(self, page, key):
+        super().__init__()
+        self.key, self.page = key, page
+        self.observation = self.scope = None
+        self.callback(page.close)
+
+    def check(self):
+        if self.observation is not None:
+            _, _, check = self.observation
+            check()
+
+
 class _SessionTabs:
     def __init__(self):
-        self.key = self.context = self.view = self.media = None
+        self.key = self.context = self.view = self.media = self.collection = None
+
+    def release(self, token=None):
+        current = self.collection
+        if current is not None and (token is None or current.key[0] is token):
+            self.collection = None
+            current.close()
 
     def close(self):
         context = self.context
         self.key = self.context = self.view = self.media = None
-        if context is not None and not context.is_closed():
-            context.close()
+        try:
+            self.release()
+        finally:
+            if context is not None and not context.is_closed():
+                context.close()
 
     @contextmanager
-    def use(self, browser, key, *, cookies, media, **options):
+    def use(self, browser, key, *, cookies, media, collection, **options):
         try:
             if self.key != key or self.context is None or self.context.is_closed():
                 self.close()
                 self.context = browser.new_context(service_workers='block', **options)
                 self.context.add_cookies(cookies)
                 self.key = key
-            if media:
+            if self.collection is not None:
+                self.collection.check()
+            if collection is not None:
+                if self.collection is None or self.collection.key != collection or self.collection.page.is_closed():
+                    self.release()
+                    self.collection = _CollectionPage(self.context.new_page(), collection)
+                yield self.collection.page
+            elif media:
                 if self.media is None or self.media.is_closed():
                     self.media = self.context.new_page()
                     self.media.route('**/*', lambda route: route.abort())
@@ -498,6 +527,8 @@ class _SessionTabs:
                 if self.view is None or self.view.is_closed():
                     self.view = self.context.new_page()
                 yield self.view
+            if self.collection is not None:
+                self.collection.check()
         except BaseException:
             with suppress(BrowserError):
                 self.close()
@@ -514,7 +545,7 @@ class _SessionAdapter(BaseAdapter):
         return self.transport.send(self.session, request, stream, timeout, verify, cert, proxies)
 
     def close(self):
-        """The loader owns the browser; closing a requests Session does not close it."""
+        self.transport.close_session(self.session)
 
 
 class CamoufoxTransport:
@@ -569,14 +600,25 @@ class CamoufoxTransport:
             self._stack.callback(self._tabs.close)
         return self._browser
 
-    def _session_tab(self, session, user_agent, verify, proxy, *, media=False):
+    def close_session(self, session):
+        def close():
+            if self._tabs.key is not None and self._tabs.key[0] is session:
+                self._tabs.close()
+        if self._worker is not None and self._browser is not None:
+            self._worker.submit(close).result()
+
+    def release_collection(self, token):
+        if self._worker is not None and self._browser is not None:
+            self._worker.submit(self._tabs.release, token).result()
+
+    def _session_tab(self, session, user_agent, verify, proxy, *, media=False, collection=None):
         browser = self._get_browser()
         cookies = browser_cookie_records(session, browserpages.SITE)
         key = (session, cookies, proxy, verify, user_agent)
-        return self._tabs.use(browser, key, cookies=cookies, media=media, proxy=_proxy(proxy), locale='en-US',
-                              ignore_https_errors=not verify, user_agent=user_agent)
+        return self._tabs.use(browser, key, cookies=cookies, media=media, collection=collection, proxy=_proxy(proxy),
+                              locale='en-US', ignore_https_errors=not verify, user_agent=user_agent)
 
-    def visit(self, session, path, select, scroll, viewer, timeout, fatal_codes, panel):
+    def visit(self, session, path, select, scroll, viewer, timeout, fatal_codes, panel, collection=None):
         if (not path.startswith('/') or path.startswith(('//', '/graphql', '/api/', '/ajax/', '/web/')) or
                 '\\' in path or '..' in path.split('/')):
             raise BadResponseException('Expected a navigable Instagram page, not an API URL')
@@ -588,13 +630,17 @@ class CamoufoxTransport:
 
         def navigate():
             user_agent = request.headers.get('User-Agent')
-            with self._session_tab(session, user_agent, settings['verify'], proxy) as page:
+            key = (collection, path, panel) if collection is not None else None
+            with self._session_tab(session, user_agent, settings['verify'], proxy, collection=key) as page:
                 result = browserpages.read_view(page, path, select, scroll, viewer, int(timeout * 1000),
-                                                fatal_codes, panel)
-                page.goto('about:blank', wait_until='commit', timeout=int(timeout * 1000))
-            _sync_site_cookies(session, self._tabs.context.cookies())
-            updated = session.prepare_request(requests.Request('GET', request.url))
-            self._tabs.key = (session, list(_cookies(updated)), proxy, settings['verify'], user_agent)
+                                                fatal_codes, panel, self._tabs.collection if key else None)
+                if key is None:
+                    page.goto('about:blank', wait_until='commit', timeout=int(timeout * 1000))
+                elif not result.paused:
+                    self._tabs.release(collection)
+                _sync_site_cookies(session, self._tabs.context.cookies())
+                updated = session.prepare_request(requests.Request('GET', request.url))
+                self._tabs.key = (session, list(_cookies(updated)), proxy, settings['verify'], user_agent)
             return result
 
         try:
@@ -741,7 +787,7 @@ class CamoufoxTransport:
             msg = HTTPMessage()
             for header in wire.headers_array():
                 msg[header['name']] = header['value']
-            raw = SpooledTemporaryFile(max_size=1024 * 1024) if stream else BytesIO()  # pylint:disable=consider-using-with
+            raw = SpooledTemporaryFile(max_size=1024 * 1024) if stream else BytesIO()
             try:
                 while (chunk := reader.evaluate(_READ)) is not None:
                     raw.write(base64.b64decode(chunk))

@@ -15,7 +15,8 @@ import requests
 from playwright.sync_api import BrowserContext
 
 from instaloader import (AbortDownloadException, BadResponseException, Instaloader, InvalidArgumentException,
-                         Hashtag, LoginException, Profile, TopSearchResults, TwoFactorAuthRequiredException)
+                         Hashtag, LoginException, LoginRequiredException, Post, PrivateProfileNotFollowedException,
+                         Profile, TopSearchResults, TwoFactorAuthRequiredException)
 from instaloader.__main__ import _main, get_cookies_from_instagram
 from instaloader.camoufoxtransport import _cookies
 from instaloader.lateststamps import LatestStamps
@@ -180,10 +181,37 @@ class Fixture(BaseHTTPRequestHandler):
             html += '</nav>'
         elif path in ('/conflict/reels/', '/partialtabs/reels/', '/tabpresent/reels/'):
             self.reply(b'', status=302, headers=[('Location', path[:-6])]); return
+        elif path == '/lazy/':
+            records = [dict(USER, username='lazy')]
+            html = (''.join(f'<a href="/p/L{i}/">post</a>' for i in range(4)) +
+                    '<div style="height:180vh"></div><script>onwheel=()=>{onwheel=null;fetch("/more-links");'
+                    'document.querySelector("main").insertAdjacentHTML("beforeend",\'<a href="/p/L4/">post</a>\')}'
+                    '</script>')
+        elif path in [f'/p/L{i}/' for i in range(5)]:
+            records = [dict(post, code=path.split('/')[2], user=dict(USER, username='lazy'))]
+        elif path == '/more-links':
+            self.reply(b'ok', 'text/plain'); return
+        elif path == '/private/':
+            records = [dict(USER, username='private', is_private=True, friendship_status={'following': False},
+                            edge_felix_video_timeline={'count': 2}, business_category_name='Artist')]
+        elif path == '/p/THREAD/':
+            parent = dict(pk='11', media_id='33', created_at=20, comment_like_count=1, text='parent', user=USER)
+            child = dict(parent, pk='12', text='preview')
+            flat = dict(parent, pk='13', parent_comment_id='11', text='reply')
+            graph = dict(id='14', created_at=20, owner=USER, text='graphql')
+            records = [parent, dict(parent, preview_child_comments=[child]), flat,
+                       dict(parent, child_comments=[child, dict(flat, media_id='other')]),
+                       dict(post, code='THREAD', edge_media_to_parent_comment={'edges': [{'node': dict(
+                           parent, edge_threaded_comments={'edges': [{'node': graph}]})}]})]
         elif path == '/demo/':
             records = [USER]
             html = ('<header><img alt="demo\'s profile picture" src="/asset.jpg"></header>'
-                    '<a href="/p/POST/">Post</a><a href="/stories/highlights/42/">Fixture</a>')
+                    '<a href="/p/POST/">Post</a><a href="/stories/highlights/42/">Fixture</a>'
+                    '<a href="#" onclick="event.preventDefault();document.querySelector(\'dialog\').showModal()">'
+                    '238 following</a>'
+                    '<dialog><a href="/demo/">Demo</a></dialog>')
+        elif path == '/demo/following/':
+            html = '<a href="/unrelated/">Recommendation</a>'
         elif path == '/demo/followers/':
             html = '<a href="/unrelated/">Recommendation</a><div role="dialog"><a href="/demo/">Demo</a></div>'
         elif path.startswith('/explore/search/keyword/'):
@@ -195,6 +223,9 @@ class Fixture(BaseHTTPRequestHandler):
             html = '<a href="/reel/REEL/">Reel</a>'
         elif path == '/demo/channel/':
             self.reply(b'', status=302, headers=[('Location', '/demo/')]); return
+        elif path == '/p/TESTCODE123extra/':
+            records = [dict(post, code='TESTCODE123', pk='34', user={'pk': '99', 'username': 'other'}),
+                       dict(post, code='TESTCODE123')]
         elif path == '/p/MISMATCH/':
             records = [dict(post, code='MISMATCH', user=dict(USER, username='split'))]
         elif path == '/p/POST/':
@@ -203,6 +234,8 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply(json.dumps([post, dict(post, code='OTHER', user={'username': 'other'})]).encode(), 'application/json'); return
         elif path == '/reel/REEL/':
             records = [{**item, 'code': 'REEL'}]
+        elif path == '/stories/empty/':
+            html = 'No story data.'
         elif path == '/stories/demo/':
             records = [group]
         elif path == '/stories/highlights/42/':
@@ -289,15 +322,32 @@ class BrowserPagesTest(unittest.TestCase):
         return directory
 
     def test_unidentified_profile_recovers_through_archived_post(self):
-        old = self.archive('welcome', ['POST', 'REMOVED'])
+        old = self.archive('welcome', ['A', 'B', 'POST', 'Q', 'R', 'S', 'T'])
+        (old / 'Z.json.xz').write_bytes((old / 'T.json.xz').read_bytes())
         new = self.root / 'demo'
         profile = self.loader.check_profile_id('welcome')
         self.assertEqual((profile.username, profile.userid), ('demo', 7))
         self.assertFalse(old.exists())
         self.assertEqual((new / 'id').read_text(), '7')
         paths = [p for p, _ in self.server.seen]
-        self.assertLess(paths.index('/p/REMOVED/'), paths.index('/p/POST/'))
+        self.assertEqual([p for p in paths if p.startswith('/p/')], ['/p/T/', '/p/A/', '/p/B/', '/p/S/', '/p/POST/'])
         self.assertLess(paths.index('/p/POST/'), paths.index('/demo/'))
+
+    def test_extended_archive_code_uses_short_page_code_only_for_matching_media_id(self):
+        code = 'TESTCODE123extra'
+        folder = self.archive('welcome', ['A'])
+        path = folder / 'z.json'
+        node = {'owner': {'id': '7'}, 'shortcode': code, 'id': '35'}
+        data = {'instaloader': {'node_type': 'Post'}, 'node': node}
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(BadResponseException, 'Could not confirm'):
+            self.loader.check_profile_id('welcome')
+        node['id'] = '33'
+        path.write_text(json.dumps(data))
+        self.server.seen.clear()
+        profile = self.loader.check_profile_id('welcome')
+        self.assertEqual((profile.username, profile.userid), ('demo', 7))
+        self.assertEqual([p for p, _ in self.server.seen if p.startswith('/p/')], [f'/p/{code}/'])
 
     def test_reused_name_updates_stamps_not_directory(self):
         old = self.archive('split', ['POST'])
@@ -316,20 +366,82 @@ class BrowserPagesTest(unittest.TestCase):
     def test_rename_refusals_leave_archive_untouched(self):
         self.archive('unknown', ['MISMATCH'])
         self.archive('blocked', ['POST'])
-        self.archive('deleted', [])
+        self.archive('deleted', [f'MISSING{i}' for i in range(11)])
         self.archive('other', ['POST'], uid='42')
         self.archive('gone', ['POST'])
         self.archive('demo', [])
-        for name, error in [('unknown', 'does not match'), ('deleted', 'Could not confirm'),
+        for name, error in [('unknown', 'does not match'), ('deleted', 'after checking 10 archived post'),
                             ('other', 'Author ID'), ('gone', 'already exists')]:
             self.ctx.profile_id_cache.clear()
             with self.subTest(name=name), self.assertRaisesRegex(BadResponseException, error):
                 self.loader.check_profile_id(name)
             self.assertTrue((self.root / name / 'id').exists())
+        self.assertEqual(len([p for p, _ in self.server.seen if p.startswith('/p/MISSING')]), 10)
         self.server.seen.clear()
         with self.assertRaises(AbortDownloadException):
             self.loader.check_profile_id('blocked')
         self.assertNotIn('/p/POST/', [p for p, _ in self.server.seen])
+
+    def test_stories_continue_only_when_identity_unavailable(self):
+        for name, pk in [('gone', 8), ('empty', 9), ('demo', 7)]:
+            self.ctx.profile_id_cache[pk] = Profile(self.ctx, {'id': str(pk), 'username': name})
+        self.assertEqual([story.owner_username for story in self.loader.get_stories([8, 9, 7])], ['demo'])
+        self.assertTrue(any('HTTP 404' in msg for msg in self.ctx.error_log))
+        self.assertTrue(any('availability unknown' in msg for msg in self.ctx.error_log))
+        self.server.restricted_paths.add('/stories/gone/')
+        self.server.seen.clear()
+        with self.assertRaises(AbortDownloadException):
+            list(self.loader.get_stories([8, 7]))
+        self.assertNotIn('/stories/demo/', [p for p, _ in self.server.seen])
+
+    def test_fast_update_fills_missing_media_on_later_page(self):
+        profile = Profile.from_username(self.ctx, 'lazy')
+        target = self.root / 'lazy'
+        target.mkdir(exist_ok=True)
+        for i in range(5):
+            for suffix in ('_1.jpg', '_2.jpg', '_2.mp4'):
+                if (i, suffix) != (4, '_2.mp4'):
+                    (target / f'L{i}{suffix}').touch()
+        self.loader.posts_download_loop(profile.get_posts(), 'lazy', True, possibly_pinned=3)
+        self.assertIn('/more-links', [p for p, _ in self.server.seen])
+        self.assertEqual([p for p, _ in self.server.seen if p.startswith('/asset.')], ['/asset.mp4'])
+        self.assertEqual((target / 'L4_2.mp4').read_bytes(), MEDIA)
+        self.assertTrue((target / 'L0.json.xz').is_file())
+
+    def test_takewhile_stops_before_scroll_and_resume_finds_later_links(self):
+        profile = Profile.from_username(self.ctx, 'lazy')
+        it = profile.get_posts()
+        with patch.object(self.loader, 'download_post') as download:
+            self.loader.posts_download_loop(it, 'lazy', True, takewhile=lambda _: False,
+                                            possibly_pinned=3)
+            download.assert_not_called()
+        self.assertNotIn('/more-links', [p for p, _ in self.server.seen])
+        resumed = profile.get_posts()
+        resumed.thaw(it.freeze())
+        self.assertEqual([post.shortcode for post in resumed], ['L3', 'L4'])
+        self.assertIn('/more-links', [p for p, _ in self.server.seen])
+
+    def test_private_access_and_observed_profile_metadata(self):
+        p = Profile.from_username(self.ctx, 'private')
+        self.assertEqual((p.igtvcount, p.business_category_name), (2, 'Artist'))
+        with self.assertRaises(PrivateProfileNotFollowedException):
+            p.get_posts()
+        with self.ctx.anonymous_copy(), self.assertRaises(LoginRequiredException):
+            p.get_posts()
+        with patch.object(self.ctx, 'username', 'private'):
+            p.check_viewer_access()
+        p = Profile.from_username(self.ctx, 'demo')
+        with patch.object(p, 'get_igtv_posts', return_value=[]), patch.object(self.loader, 'posts_download_loop') as loop:
+            self.loader.download_igtv(p)
+        self.assertIsNone(loop.call_args.kwargs['total_count'])
+
+    def test_comment_archive_preserves_page_replies(self):
+        post = Post(self.ctx, {'shortcode': 'THREAD', 'id': '33'})
+        self.loader.update_comments(str(self.root / 'thread'), post)
+        parent, = json.loads((self.root / 'thread_comments.json').read_text())
+        self.assertEqual((parent['id'], parent['owner']['username']), (11, 'demo'))
+        self.assertEqual([(r['id'], r['text']) for r in parent['answers']],
+                         [(14, 'graphql'), (13, 'reply'), (12, 'preview')])
 
     def test_profile_from_javascript_labelled_data(self):
         for name in ('split', 'prefixed'):
@@ -582,7 +694,7 @@ class BrowserPagesTest(unittest.TestCase):
                     self.assertNotIn(f'/{name}/reels/', [path for path, _ in self.server.seen])
                 else:
                     with self.assertRaises(BadResponseException):
-                        p.get_reels()
+                        next(p.get_reels())
                     self.assertIn(f'/{name}/reels/', [path for path, _ in self.server.seen])
 
     def test_secondary_page_collections(self):
@@ -590,6 +702,7 @@ class BrowserPagesTest(unittest.TestCase):
         self.assertEqual(next(users).username, 'demo')
         p = Profile.from_username(self.ctx, 'demo')
         self.assertEqual([u.username for u in p.get_followers()], ['demo'])
+        self.assertEqual([u.username for u in p.get_followees()], ['demo'])
         self.assertEqual([post.shortcode for post in p.get_tagged_posts()], ['POST'])
         tag = Hashtag.from_name(self.ctx, 'demo')
         self.assertEqual([post.shortcode for post in tag.get_posts_resumable()], ['POST'])

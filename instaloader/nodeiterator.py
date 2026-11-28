@@ -81,8 +81,12 @@ class NodeIterator(Iterator[T]):
                  first_data: Optional[Dict[str, Any]] = None,
                  is_first: Optional[Callable[[T, Optional[T]], bool]] = None,
                  doc_id: Optional[str] = None,
-                 web_api: bool = False):
+                 web_api: bool = False, *, load_page: Optional[Callable[[list], Dict]] = None,
+                 release: Optional[Callable[[], None]] = None):
+        self._load_page = load_page
+        self._release = release
         self._context = context
+        self._context_username = context.username
         self._query_hash = query_hash
         self._doc_id = doc_id
         self._web_api = web_api
@@ -92,9 +96,11 @@ class NodeIterator(Iterator[T]):
         self._query_referer = query_referer
         self._page_index = 0
         self._total_index = 0
+        self._best_before = datetime.now() + NodeIterator._shelf_life
         if first_data is not None:
             self._data = first_data
-            self._best_before = datetime.now() + NodeIterator._shelf_life
+        elif load_page is not None:
+            self._data = {'edges': [], 'page_info': {'has_next_page': True, 'observed_codes': []}}
         else:
             self._data = self._query()
         self._first_node: Optional[Dict] = None
@@ -107,7 +113,19 @@ class NodeIterator(Iterator[T]):
     def __iter__(self):
         return self
 
+    def close(self):
+        """Release any retained browser page without discarding resumable progress."""
+        if self._release is not None:
+            self._release()
+
     def __next__(self) -> T:
+        try:
+            return self._next()
+        except BaseException:
+            self.close()
+            raise
+
+    def _next(self) -> T:
         if self._page_index < len(self._data['edges']):
             node = self._data['edges'][self._page_index]['node']
             page_index, total_index = self._page_index, self._total_index
@@ -124,7 +142,9 @@ class NodeIterator(Iterator[T]):
                 self._first_node, self._first_item = node, item
             return item
         if self._data.get('page_info', {}).get('has_next_page'):
-            query_response = self._query(self._data['page_info']['end_cursor'])
+            info = self._data['page_info']
+            query_response = (self._load_page(info['observed_codes']) if self._load_page is not None
+                              else self._query(info['end_cursor']))
             if self._data['edges'] != query_response['edges'] and len(query_response['edges']) > 0:
                 page_index, data = self._page_index, self._data
                 try:
@@ -133,7 +153,9 @@ class NodeIterator(Iterator[T]):
                 except KeyboardInterrupt:
                     self._page_index, self._data = page_index, data
                     raise
-                return self.__next__()
+                return self._next()
+            if self._load_page is not None:
+                self._data['page_info'] = {'has_next_page': False}
         raise StopIteration()
 
     @property
@@ -151,7 +173,7 @@ class NodeIterator(Iterator[T]):
         """Magic string for easily identifying a matching iterator file for resuming (hash of some parameters)."""
         magic_hash = hashlib.blake2b(digest_size=6)
         magic_hash.update(json.dumps(
-            [self._query_hash, self._query_variables, self._query_referer, self._context.username]
+            [self._query_hash, self._query_variables, self._query_referer, self._context_username]
         ).encode())
         return base64.urlsafe_b64encode(magic_hash.digest()).decode()
 
@@ -190,7 +212,7 @@ class NodeIterator(Iterator[T]):
             query_hash=self._query_hash,
             query_variables=self._query_variables,
             query_referer=self._query_referer,
-            context_username=self._context.username,
+            context_username=self._context_username,
             total_index=max(self.total_index - 1, 0),
             best_before=self._best_before.timestamp() if self._best_before else None,
             remaining_data=remaining_data,
@@ -210,11 +232,9 @@ class NodeIterator(Iterator[T]):
         """
         if self._total_index or self._page_index:
             raise InvalidArgumentException("thaw() called on already-used iterator.")
-        if (self._query_hash != frozen.query_hash or
-                self._query_variables != frozen.query_variables or
-                self._query_referer != frozen.query_referer or
-                self._context.username != frozen.context_username or
-                self._doc_id != frozen.doc_id):
+        identity = self._query_hash, self._query_variables, self._query_referer, self._context_username, self._doc_id
+        if (identity != (frozen.query_hash, frozen.query_variables, frozen.query_referer, frozen.context_username,
+                         frozen.doc_id) or self._context.username != frozen.context_username):
             raise InvalidArgumentException("Mismatching resume information.")
         if not frozen.best_before:
             raise InvalidArgumentException("\"best before\" date missing.")
@@ -269,8 +289,14 @@ def resumable_iteration(context: InstaloaderContext,
     .. versionchanged:: 4.7
        Also interrupt on :class:`AbortDownloadException`.
     """
-    if not enabled or not isinstance(iterator, NodeIterator):
+    if not isinstance(iterator, NodeIterator):
         yield False, 0
+        return
+    if not enabled:
+        try:
+            yield False, 0
+        finally:
+            iterator.close()
         return
     is_resuming = False
     start_index = 0
@@ -297,6 +323,8 @@ def resumable_iteration(context: InstaloaderContext,
         save(iterator.freeze(), resume_file_path)
         context.log("\nSaved resume information to {}.".format(resume_file_path))
         raise
+    finally:
+        iterator.close()
     if resume_file_exists:
         os.unlink(resume_file_path)
         context.log("Iteration complete, deleted resume information file {}.".format(resume_file_path))

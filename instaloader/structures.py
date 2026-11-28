@@ -3,7 +3,7 @@ import lzma
 import re
 from base64 import b64decode, b64encode
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Union
 from unicodedata import normalize
@@ -80,7 +80,7 @@ class PostComment:
     @property
     def created_at_utc(self) -> datetime:
         """ :class:`~datetime.datetime` when comment was created (UTC). """
-        return datetime.utcfromtimestamp(self._node['created_at'])
+        return datetime.fromtimestamp(self._node['created_at'], timezone.utc).replace(tzinfo=None)
 
     @property
     def text(self):
@@ -607,16 +607,15 @@ class Post:
             return self._field('edge_media_to_comment', 'count')
 
     def get_comments(self) -> Iterable[PostComment]:
-        path = f'/p/{browserpages.segment(self.shortcode, browserpages.CODE)}/'
-        fields = ('pk', 'text', 'user', 'created_at', 'comment_like_count')
-        view = self._context.browser_page(path, lambda n: str(n.get('media_id')) == str(self.mediaid)
-                                         and all(k in n for k in fields))
-        seen = set()
-        for node in view.records:
-            if node['pk'] not in seen:
-                seen.add(node['pk'])
-                yield PostComment.from_iphone_struct(self._context, node, iter(()), self)
-        if not seen and self.comments:
+        def answer(node):
+            reply = PostComment(self._context, node, iter(()), self)
+            return PostCommentAnswer(reply.id, reply.created_at_utc, reply.text, reply.owner, reply.likes_count)
+
+        found = False
+        for node, children in browserpages.comment_threads(self._context, self.shortcode, self.mediaid):
+            found = True
+            yield PostComment(self._context, node, map(answer, children), self)
+        if not found and self.comments:
             raise BadResponseException('Browser page did not expose comments for this post.')
 
     def get_likes(self) -> Iterator['Profile']:
@@ -698,6 +697,7 @@ class Profile:
         self._context = context
         self._node = node
         self._has_full_metadata = False
+        self._following_row = False
         self._browser_links: List[str] = []
         self._browser_reels_tab: Optional[bool] = None
         self._iphone_struct_ = None
@@ -715,6 +715,13 @@ class Profile:
         return profile
 
     @classmethod
+    def _from_following_row(cls, context: InstaloaderContext, row: Dict[str, Any]) -> "Profile":
+        profile = cls(context, row)
+        profile._following_row = True
+        context.profile_id_cache[profile.userid] = profile
+        return profile
+
+    @classmethod
     def from_id(cls, context: InstaloaderContext, profile_id: int) -> "Profile":
         if profile_id not in context.profile_id_cache:
             raise BadResponseException('Open a profile by username before looking it up by numeric ID.')
@@ -725,14 +732,12 @@ class Profile:
         """Create a profile from a given iphone_struct.
 
         .. versionadded:: 4.9"""
-        return cls(context, {
-            "id": media["pk"],
-            "username": media["username"],
-            "is_private": media["is_private"],
-            "full_name": media["full_name"],
-            "profile_pic_url_hd": media["profile_pic_url"],
-            "iphone_struct": media,
-        })
+        node = {'id': media['pk'], 'username': media['username'], 'iphone_struct': media}
+        for key, field in [('is_private', 'is_private'), ('full_name', 'full_name'),
+                           ('profile_pic_url', 'profile_pic_url_hd')]:
+            if key in media:
+                node[field] = media[key]
+        return cls(context, node)
 
     @classmethod
     def own_profile(cls, context: InstaloaderContext) -> "Profile":
@@ -742,6 +747,8 @@ class Profile:
         return cls.from_username(context, name)
 
     def _asdict(self):
+        if self._following_row:
+            self._obtain_metadata()
         json_node = self._node.copy()
         json_node.pop('edge_media_collections', None)
         json_node.pop('edge_owner_to_timeline_media', None)
@@ -754,9 +761,12 @@ class Profile:
     def _obtain_metadata(self):
         if not self._has_full_metadata:
             profile = Profile.from_username(self._context, self._node['username'])
-            self._node = profile._node  # pylint:disable=protected-access
-            self._browser_links = profile._browser_links  # pylint:disable=protected-access
-            self._browser_reels_tab = profile._browser_reels_tab  # pylint:disable=protected-access
+            expected = self._node.get('id') or self._node['pk']
+            if str(profile.userid) != str(expected):
+                raise BadResponseException(f'Profile {self.username} does not match expected ID {expected}.')
+            self._node = profile._node
+            self._browser_links = profile._browser_links
+            self._browser_reels_tab = profile._browser_reels_tab
             self._has_full_metadata = True
 
     @staticmethod
@@ -805,7 +815,7 @@ class Profile:
     @property
     def userid(self) -> int:
         """User ID"""
-        return int(self._metadata('id'))
+        return int(self._node['id'] if 'id' in self._node else self._node['pk'])
 
     @property
     def username(self) -> str:
@@ -836,8 +846,10 @@ class Profile:
         return self._node.get('edge_owner_to_timeline_media', {}).get('count')
 
     @property
-    def igtvcount(self) -> int:
-        return self._metadata('edge_felix_video_timeline', 'count')
+    def igtvcount(self) -> Optional[int]:
+        if 'edge_felix_video_timeline' not in self._node:
+            self._obtain_metadata()
+        return (self._node.get('edge_felix_video_timeline') or {}).get('count')
 
     @property
     def followers(self) -> int:
@@ -969,8 +981,21 @@ class Profile:
 	   Use :attr:`profile_pic_url`."""
         return self.profile_pic_url
 
+    def check_viewer_access(self) -> None:
+        if 'is_private' not in self._node:
+            self._obtain_metadata()
+        if self._node.get('is_private') is not True:
+            return
+        if not self._context.is_logged_in:
+            raise LoginRequiredException(f'Login required to access private profile {self.username}.')
+        following = (self._node.get('friendship_status') or {}).get('following', self._node.get('followed_by_viewer'))
+        if self.username != (self._context.username or '').lower() and following is False:
+            raise PrivateProfileNotFollowedException(f'Profile {self.username} is private but not followed.')
+
     def get_posts(self) -> NodeIterator[Post]:
-        return browserpages.grid(self._context, f'/{self.username}/', self.username)
+        self.check_viewer_access()
+        return browserpages.grid(self._context, f'/{self.username}/', self.username,
+                                 seed_view=self._context.take_profile_grid(self.username, self.userid))
 
     def get_saved_posts(self) -> NodeIterator[Post]:
         if self.username != self._context.username:
@@ -978,9 +1003,11 @@ class Profile:
         return browserpages.grid(self._context, f'/{self.username}/saved/all-posts/')
 
     def get_tagged_posts(self) -> NodeIterator[Post]:
+        self.check_viewer_access()
         return browserpages.grid(self._context, f'/{self.username}/tagged/')
 
     def get_reels(self) -> NodeIterator[Post]:
+        self.check_viewer_access()
         path = f'/{self.username}/reels/'
         linked = any(link.rstrip('/').lower() == path.rstrip('/') for link in self._browser_links)
         if self._browser_reels_tab is False and not linked and self._node.get('has_clips') is not True:
@@ -991,6 +1018,7 @@ class Profile:
         return browserpages.grid(self._context, path, self.username, reels=True)
 
     def get_igtv_posts(self) -> NodeIterator[Post]:
+        self.check_viewer_access()
         return browserpages.grid(self._context, f'/{self.username}/channel/', self.username)
 
     @staticmethod
@@ -998,17 +1026,13 @@ class Profile:
         return lambda post, first: first is None or post.date_local > first.date_local
 
     def get_followed_hashtags(self) -> NodeIterator['Hashtag']:
-        path = f'/{self.username}/following/'
-        view = self._context.browser_page(path, scroll=True, panel='hashtags')
-        rows = [{'name': m[1]} for link in view.links if (m := re.fullmatch(r'/explore/tags/(\w+)/', link))]
-        return browserpages.snapshot_iterator(self._context, path + '#hashtags', rows,
-                                              lambda n: Hashtag(self._context, n))
+        return browserpages.followed_hashtags(self._context, self.username, self.userid)
 
     def get_followers(self) -> NodeIterator['Profile']:
         return browserpages.people(self._context, f'/{self.username}/followers/')
 
     def get_followees(self) -> NodeIterator['Profile']:
-        return browserpages.people(self._context, f'/{self.username}/following/')
+        return browserpages.followees(self._context, self.username, self.userid)
 
     def get_similar_accounts(self) -> Iterator['Profile']:
         return browserpages.people(self._context, f'/{self.username}/', panel='similar')
@@ -1687,7 +1711,6 @@ def load_structure_from_file(context: InstaloaderContext, filename: str) -> Json
     if compressed:
         fp = lzma.open(filename, 'rt')
     else:
-        # pylint:disable=consider-using-with
         fp = open(filename, 'rt')
     json_structure = json.load(fp)
     fp.close()
