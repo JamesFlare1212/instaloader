@@ -1,5 +1,6 @@
 import getpass
 import json
+import lzma
 import os
 import platform
 import re
@@ -11,6 +12,7 @@ from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from functools import wraps
 from io import BytesIO
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, IO, Iterator, List, Optional, Set, Union, cast
 from urllib.parse import urlparse
@@ -623,7 +625,7 @@ class Instaloader:
         with open(filename, 'wb') as sessionfile:
             os.chmod(filename, 0o600)
             self.context.save_session_to_file(sessionfile)
-            self.context.log("Saved session to %s." % filename)
+            self.context.log(f"Saved session to {filename}")
 
     def load_session_from_file(self, username: str, filename: Optional[str] = None) -> None:
         """Internally stores :class:`requests.Session` object loaded from file.
@@ -638,7 +640,7 @@ class Instaloader:
                 filename = get_legacy_session_filename(username)
         with open(filename, 'rb') as sessionfile:
             self.context.load_session_from_file(username, sessionfile)
-            self.context.log("Loaded session from %s." % filename)
+            self.context.log(f"Loaded session from {filename}")
 
     def test_login(self) -> Optional[str]:
         """Returns the Instagram username to which given :class:`requests.Session` object belongs, or None."""
@@ -1271,6 +1273,49 @@ class Instaloader:
             text_file.write(str(profile.userid) + "\n")
             self.context.log("Stored ID {0} for profile {1}.".format(profile.userid, profile.username))
 
+    def _archived_post_codes(self, profile_name: str, profile_id: int) -> Iterator[str]:
+        directory = Path(self._get_id_filename(profile_name)).parent
+        seen = set()
+        for path in sorted(directory.glob('*.json*'), reverse=True):
+            if not path.name.endswith(('.json', '.json.xz')) or not path.is_file():
+                continue
+            try:
+                with (lzma.open(path, 'rb') if path.suffix == '.xz' else path.open('rb')) as source:
+                    raw = source.read(4 * 1024 * 1024 + 1)
+                if len(raw) > 4 * 1024 * 1024:
+                    continue
+                data = json.loads(raw)
+                if data['instaloader']['node_type'] != 'Post':
+                    continue
+                node = data['node']
+                user = node.get('owner') or node.get('user')
+                code = node.get('shortcode') or node.get('code')
+                if (isinstance(user, dict) and str(user.get('pk') or user.get('id')) == str(profile_id)
+                        and isinstance(code, str) and re.fullmatch(browserpages.CODE, code) and code not in seen):
+                    seen.add(code)
+                    yield code
+            except (OSError, EOFError, lzma.LZMAError, ValueError, AttributeError, KeyError, TypeError):
+                continue
+
+    def _recover_profile(self, old_name: str, profile_id: int) -> Profile:
+        def verify(name):
+            profile = Profile.from_username(self.context, name)
+            if profile.userid != profile_id:
+                raise BadResponseException(f'Profile {name} does not match stored ID {profile_id}; archive unchanged.')
+            return profile
+
+        cached = self.context.profile_id_cache.get(profile_id)
+        if cached and cached.username != old_name.lower():
+            with suppress(browserpages.PageIdentityUnavailable, ProfileNotExistsException):
+                return verify(cached.username)
+        for code in islice(self._archived_post_codes(old_name, profile_id), 3):
+            with suppress(browserpages.PageIdentityUnavailable, ProfileNotExistsException):
+                name = browserpages.archived_post_owner(self.context, code, profile_id)
+                if name:
+                    return verify(name)
+        raise BadResponseException(f'Could not confirm a current username for {old_name} (stored ID {profile_id}) '
+                                   'from this session or archived posts; archive unchanged.')
+
     def check_profile_id(self, profile_name: str, latest_stamps: Optional[LatestStamps] = None) -> Profile:
         """
         Consult locally stored ID of profile with given name, check whether ID matches and whether name
@@ -1288,7 +1333,7 @@ class Instaloader:
         profile_name_not_exists_err = None
         try:
             profile = Profile.from_username(self.context, profile_name)
-        except ProfileNotExistsException as err:
+        except (ProfileNotExistsException, browserpages.PageIdentityUnavailable) as err:
             profile_name_not_exists_err = err
         if latest_stamps is None:
             profile_id = self.load_profile_id(profile_name)
@@ -1303,25 +1348,20 @@ class Instaloader:
                 else:
                     self.context.log("Trying to find profile {0} using its unique ID {1}.".format(profile_name,
                                                                                                   profile_id))
-                profile_from_id = Profile.from_id(self.context, profile_id)
+                profile_from_id = self._recover_profile(profile_name, profile_id)
                 newname = profile_from_id.username
-                if profile_name == newname:
-                    self.context.error(
-                        f"Warning: Profile {profile_name} could not be retrieved by its name, but by its ID.")
+                if profile_name.lower() == newname:
                     return profile_from_id
-                self.context.error("Profile {0} has changed its name to {1}.".format(profile_name, newname))
                 if latest_stamps is None:
-                    if ((format_string_contains_key(self.dirname_pattern, 'profile') or
-                         format_string_contains_key(self.dirname_pattern, 'target'))):
-                        os.rename(self.dirname_pattern.format(profile=profile_name.lower(),
-                                                              target=profile_name.lower()),
-                                  self.dirname_pattern.format(profile=newname.lower(),
-                                                              target=newname.lower()))
-                    else:
-                        os.rename('{0}/{1}_id'.format(self.dirname_pattern.format(), profile_name.lower()),
-                                  '{0}/{1}_id'.format(self.dirname_pattern.format(), newname.lower()))
+                    source, dest = (Path(self._get_id_filename(name)) for name in (profile_name, newname))
+                    if source.name == 'id':
+                        source, dest = source.parent, dest.parent
+                    if os.path.lexists(dest):
+                        raise BadResponseException(f'{dest} already exists; refusing to overwrite the archive.')
+                    source.rename(dest)
                 else:
                     latest_stamps.rename_profile(profile_name, newname)
+                self.context.log(f'Profile {profile_name} has changed its name to {newname} (ID {profile_id}).')
                 return profile_from_id
             return profile
         if profile is not None:

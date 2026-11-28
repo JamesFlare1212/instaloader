@@ -17,7 +17,7 @@ from . import (AbortDownloadException, BadCredentialsException, Instaloader, Ins
 from .instaloader import (get_default_session_filename, get_default_stamps_filename)
 from .lateststamps import LatestStamps
 try:
-    import browser_cookie3  # type: ignore[import-untyped]
+    import browser_cookie3  # type: ignore[import-not-found,import-untyped]
     bc3_library = True
 except ImportError:
     bc3_library = False
@@ -293,16 +293,14 @@ def _main(instaloader: Instaloader, targetlist: List[str],
 
 def main():
     parser = ArgumentParser(description=__doc__, add_help=False, usage=usage_string(),
-                            epilog="The complete documentation can be found at "
-                                   "https://instaloader.github.io/.",
+                            epilog="Camoufox fork. See docs/usage.md in this checkout.",
                             fromfile_prefix_chars='+')
 
     g_targets = parser.add_argument_group("What to Download",
                                           "Specify a list of targets. For each of these, Instaloader creates a folder "
-                                          "and downloads all posts. The following targets are supported:")
+                                          "and downloads posts exposed by the page:")
     g_targets.add_argument('profile', nargs='*',
-                           help="Download profile. If an already-downloaded profile has been renamed, Instaloader "
-                                "automatically finds it by its unique ID and renames the folder likewise.")
+                           help="Download posts visible on a profile.")
     g_targets.add_argument('_at_profile', nargs='*', metavar="@profile",
                            help="Download all followees of profile. Requires login. "
                                 "Consider using :feed rather than @yourself.")

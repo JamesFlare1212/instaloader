@@ -1,15 +1,13 @@
 """Download pictures (or videos) along with their captions and other metadata from Instagram."""
 
 
-__version__ = '4.16'
+import sys
 
+if sys.version_info < (3, 13):
+    raise RuntimeError('This fork requires Python 3.13 or newer.')
 
-try:
-    import win_unicode_console  # type: ignore[import-not-found,import-untyped]
-except ImportError:
-    pass
-else:
-    win_unicode_console.enable()
+__version__ = '4.16+camoufox'
+
 
 from .exceptions import *
 from .instaloader import Instaloader as Instaloader

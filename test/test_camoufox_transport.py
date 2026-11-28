@@ -1,4 +1,5 @@
 import json
+import lzma
 import tempfile
 import threading
 import time
@@ -17,6 +18,7 @@ from instaloader import (AbortDownloadException, BadResponseException, Instaload
                          Hashtag, LoginException, Profile, TopSearchResults, TwoFactorAuthRequiredException)
 from instaloader.__main__ import _main, get_cookies_from_instagram
 from instaloader.camoufoxtransport import _cookies
+from instaloader.lateststamps import LatestStamps
 
 
 MEDIA = bytes(range(256)) * 8193
@@ -193,6 +195,8 @@ class Fixture(BaseHTTPRequestHandler):
             html = '<a href="/reel/REEL/">Reel</a>'
         elif path == '/demo/channel/':
             self.reply(b'', status=302, headers=[('Location', '/demo/')]); return
+        elif path == '/p/MISMATCH/':
+            records = [dict(post, code='MISMATCH', user=dict(USER, username='split'))]
         elif path == '/p/POST/':
             html = '<script>fetch("/site-provided-post-data").then(r=>r.json())</script>'
         elif path == '/site-provided-post-data':
@@ -206,7 +210,7 @@ class Fixture(BaseHTTPRequestHandler):
         elif path == '/incomplete/':
             records = [dict(post, carousel_media_count=3)]
         else:
-            self.reply(b'', status=404); return
+            self.reply(b'<main>Page not found</main>', status=404); return
         if path.startswith('/accounts/login/') and self.server.async_submit in ('enable-after-input', 'change-action'):
             html = html.replace('<button>', '<button disabled>')
             change = "button.formAction = 'http://localhost:' + location.port + '/offsite';" if self.server.async_submit == 'change-action' else ''
@@ -272,6 +276,60 @@ class BrowserPagesTest(unittest.TestCase):
         self.assertTrue(all('sessionid=fixture' in c for p,c in self.server.seen if p.startswith('/stories/')))
         self.assertTrue(any(p == '/asset.mp4' and 'sessionid=fixture' in c for p, c in self.server.seen))
         self.assertEqual(self.loader.save_session()['sessionid'], 'fixture')
+
+    def archive(self, name, codes, uid='7'):
+        directory = self.root / name
+        directory.mkdir()
+        (directory / 'id').write_text(uid)
+        for code in codes:
+            data = {'instaloader': {'node_type': 'Post'},
+                    'node': {'shortcode': code, 'owner': {'id': uid, 'username': name}}}
+            with lzma.open(directory / f'{code}.json.xz', 'wt') as f:
+                json.dump(data, f)
+        return directory
+
+    def test_unidentified_profile_recovers_through_archived_post(self):
+        old = self.archive('welcome', ['POST', 'REMOVED'])
+        new = self.root / 'demo'
+        profile = self.loader.check_profile_id('welcome')
+        self.assertEqual((profile.username, profile.userid), ('demo', 7))
+        self.assertFalse(old.exists())
+        self.assertEqual((new / 'id').read_text(), '7')
+        paths = [p for p, _ in self.server.seen]
+        self.assertLess(paths.index('/p/REMOVED/'), paths.index('/p/POST/'))
+        self.assertLess(paths.index('/p/POST/'), paths.index('/demo/'))
+
+    def test_reused_name_updates_stamps_not_directory(self):
+        old = self.archive('split', ['POST'])
+        stamps = LatestStamps(str(self.root / 'stamps.ini'))
+        stamps.save_profile_id('split', 7)
+        stamps.data.set('split', stamps.REELS_TIMESTAMP, 'saved')
+        profile = self.loader.check_profile_id('split', stamps)
+        self.assertEqual((profile.username, profile.userid), ('demo', 7))
+        stamps = LatestStamps(stamps.file)
+        self.assertIsNone(stamps.get_profile_id('split'))
+        self.assertEqual(stamps.get_profile_id('demo'), 7)
+        self.assertEqual(stamps.data.get('demo', stamps.REELS_TIMESTAMP), 'saved')
+        self.assertTrue(old.exists())
+        self.assertFalse((self.root / 'demo').exists())
+
+    def test_rename_refusals_leave_archive_untouched(self):
+        self.archive('unknown', ['MISMATCH'])
+        self.archive('blocked', ['POST'])
+        self.archive('deleted', [])
+        self.archive('other', ['POST'], uid='42')
+        self.archive('gone', ['POST'])
+        self.archive('demo', [])
+        for name, error in [('unknown', 'does not match'), ('deleted', 'Could not confirm'),
+                            ('other', 'Author ID'), ('gone', 'already exists')]:
+            self.ctx.profile_id_cache.clear()
+            with self.subTest(name=name), self.assertRaisesRegex(BadResponseException, error):
+                self.loader.check_profile_id(name)
+            self.assertTrue((self.root / name / 'id').exists())
+        self.server.seen.clear()
+        with self.assertRaises(AbortDownloadException):
+            self.loader.check_profile_id('blocked')
+        self.assertNotIn('/p/POST/', [p for p, _ in self.server.seen])
 
     def test_profile_from_javascript_labelled_data(self):
         for name in ('split', 'prefixed'):

@@ -16,6 +16,10 @@ NAME = r'[A-Za-z0-9_][A-Za-z0-9._]{0,29}'
 CODE = r'[A-Za-z0-9_-]+'
 
 
+class PageIdentityUnavailable(BadResponseException):
+    pass
+
+
 def segment(value, pattern):
     if not re.fullmatch(pattern, str(value)):
         raise InvalidArgumentException('Invalid browser page identifier')
@@ -146,6 +150,8 @@ def _read_document(page, path, select, scroll, viewer, timeout, panel, view, acc
         raise AbortDownloadException('Browser navigation failed; stopping without a retry.') from err
     page.wait_for_timeout(1000)
     check()
+    if response and response.status in (404, 410):
+        raise PageIdentityUnavailable(f'Browser page unavailable (HTTP {response.status}).')
     if not response or not response.ok:
         raise BadResponseException('Browser page unavailable')
     if viewer:
@@ -197,7 +203,7 @@ def _read_document(page, path, select, scroll, viewer, timeout, panel, view, acc
         if stable >= 3:
             break
         if not relation:
-            page.mouse.wheel(0, 700)
+            page.mouse.wheel(0, page.evaluate('Math.max(1, Math.round(innerHeight * 0.85))'))
         page.wait_for_timeout(700)
     else:
         raise BadResponseException('Browser grid did not settle; refusing to report a complete listing.')
@@ -224,7 +230,7 @@ def profile_data(context, username):
     view = context.browser_page(f'/{name}/', lambda n: str(n.get('username', '')).lower() == name
                                 and identifier(n).isdigit())
     if not view.records:
-        raise BadResponseException(f'The profile page did not identify {name}.')
+        raise PageIdentityUnavailable(f'The profile page did not identify {name}.')
     ids = {identifier(n) for n in view.records if n.get('pk')} or {identifier(n) for n in view.records}
     if len(ids) != 1:
         raise BadResponseException(f'Ambiguous profile ID for {name}.')
@@ -245,6 +251,27 @@ def profile_data(context, username):
     if view.avatar and not data.get('profile_pic_url_hd'):
         data['profile_pic_url_hd'] = view.avatar
     return data, list(view.links), view.reels_tab
+
+
+def archived_post_owner(context, code, profile_id):
+    view = context.browser_page(f'/p/{segment(code, CODE)}/', lambda n: (n.get('code') or n.get('shortcode')) == code
+                                and bool(owner(n)))
+    names = set()
+    for node in view.records:
+        user = node.get('user') or node['owner']
+        if user.get('has_blocked_viewer'):
+            raise AbortDownloadException('This profile is not accessible to the current session.')
+        uid = user.get('pk') or user.get('id')
+        if uid is None:
+            continue
+        if str(uid) != str(profile_id):
+            raise BadResponseException(f'Author ID on post {code} conflicts with stored ID {profile_id}.')
+        names.add(owner(node))
+    if not names:
+        return None
+    if len(names) != 1 or not re.fullmatch(NAME, name := names.pop()):
+        raise BadResponseException(f'Ambiguous author on post {code}.')
+    return name
 
 
 def post_data(context, path, code, username=None):

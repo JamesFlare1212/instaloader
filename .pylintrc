@@ -13,7 +13,7 @@ jobs=1
 limit-inference-results=100
 load-plugins=
 persistent=yes
-py-version=3.8
+py-version=3.13
 recursive=no
 unsafe-load-any-extension=no
 

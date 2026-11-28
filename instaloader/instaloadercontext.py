@@ -6,6 +6,7 @@ import shutil
 import sys
 import textwrap
 import time
+from weakref import WeakKeyDictionary
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from functools import partial
@@ -58,6 +59,7 @@ class InstaloaderContext:
         self._session = self.get_anonymous_session()
         self.username: Optional[str] = None
         self.sleep = sleep
+        self._next_page_at: WeakKeyDictionary[requests.Session, float] = WeakKeyDictionary()
         self.quiet = quiet
         self.max_connection_attempts = max_connection_attempts
         del iphone_support
@@ -204,7 +206,6 @@ class InstaloaderContext:
         if not any(c.name == 'sessionid' and c.value and not c.is_expired() for c in self._session.cookies):
             return None
         try:
-            self.do_sleep()
             self._rate_controller.wait_before_query('other')
             return self._transport.editor_username(self._session, self.request_timeout)
         except (AbortDownloadException, ConnectionException, requests.RequestException) as err:
@@ -217,15 +218,22 @@ class InstaloaderContext:
         self.load_session(*self._transport.sign_in(None, code=two_factor_code, timeout=self.request_timeout))
 
     def browser_page(self, path, select=None, *, scroll=False, viewer=False, panel=None):
-        self.do_sleep()
+        session = self._session
+        if self.sleep and session in self._next_page_at:
+            remaining = self._next_page_at[session] - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
         self._rate_controller.wait_before_query('other')
-        return self._transport.visit(self._session, path, select, scroll, viewer,
-                                     self.request_timeout, self.fatal_status_codes, panel)
+        result = self._transport.visit(session, path, select, scroll, viewer,
+                                       self.request_timeout, self.fatal_status_codes, panel)
+        if self.sleep:
+            self._next_page_at[session] = time.monotonic() + random.triangular(2, 6, 3)
+        return result
 
     def do_sleep(self):
-        """Sleep a short time if self.sleep is set. Called before each request to instagram.com."""
+        """Pause before retrying a failed media transfer when sleep is enabled."""
         if self.sleep:
-            time.sleep(min(random.expovariate(0.6), 15.0))
+            time.sleep(min(1.0 + random.expovariate(0.6), 15.0))
 
     def _raise_for_download_status(self, resp: requests.Response) -> None:
         if resp.status_code in (401, 403, 429, *self.fatal_status_codes):

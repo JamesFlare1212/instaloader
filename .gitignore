@@ -1,3 +1,10 @@
 __pycache__/
-.mypy_cache/
-.download/
+*.py[cod]
+*.egg-info/
+/.venv/
+/.work/
+/.download/
+/.mypy_cache/
+/.pytest_cache/
+/build/
+/dist/
