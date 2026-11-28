@@ -30,9 +30,6 @@ keywords = (['instagram', 'instagram-scraper', 'instagram-client', 'instagram-fe
              'pictures', 'instagram-user-photos', 'instagram-photos', 'instagram-metadata', 'instagram-downloader',
              'instagram-stories'])
 
-# NOTE that many of the values defined in this file are duplicated on other places, such as the
-# documentation.
-
 setup(
     name='instaloader',
     version=get_version(),

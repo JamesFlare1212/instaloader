@@ -7,7 +7,6 @@ import subprocess
 import sys
 import urllib.request
 
-# copy the required files into repo root
 shutil.copy('docs/favicon.ico', '.')
 shutil.copy('deploy/windows/instaloader.spec', '.')
 
@@ -28,11 +27,9 @@ if __name__ == "__main__":
 """
 
 with open('instaloader/__main__.py', 'r') as f:
-    # adjust imports for changed file structure
     regex = re.compile(r'from (?:(\.[^ ]+ )|\.( ))import')
     lines = [regex.sub(r'from instaloader\1\2import', line) for line in f.readlines()]
 
-    # insert code for magic exe behavior
     index = lines.index('if __name__ == "__main__":\n')
     code_lines = [cl + '\n' for cl in code.splitlines()]
     for i, code_line in enumerate(code_lines):
@@ -47,7 +44,6 @@ with open('__main__.py', 'w+') as f:
 
 os.makedirs('dist/licenses', exist_ok=True)
 
-# install dependencies, invoke PyInstaller and collect licenses
 commands = ["pip install pipenv==2026.10.3",
             f"pipenv --python {sys.version_info.major}.{sys.version_info.minor} sync --dev",
             "pipenv run python -m pip install .",
@@ -65,7 +61,6 @@ for command in commands:
     if err != 0:
         sys.exit(err)
 
-# calculate and store MD5 hash for created executable
 hash_md5 = hashlib.md5()
 with open('dist/instaloader.exe', 'rb') as f:
     for chunk in iter(lambda: f.read(4096), b''):
@@ -74,7 +69,6 @@ with open('dist/instaloader.exe', 'rb') as f:
 with open('dist/instaloader.exe.md5', 'w+') as f:
     f.write('{} *instaloader.exe\n'.format(hash_md5.hexdigest()))
 
-# include the remaining license texts
 shutil.copy('LICENSE', 'dist/LICENSE.txt')
 shutil.copy('deploy/windows/NOTICE.txt', 'dist/licenses/NOTICE.txt')
 shutil.copy('deploy/windows/GPL-3.0.txt', 'dist/licenses/GPL-3.0.txt')
@@ -82,5 +76,4 @@ shutil.copy(os.path.join(sys.base_prefix, 'LICENSE.txt'), 'dist/licenses/Python.
 urllib.request.urlretrieve('https://raw.githubusercontent.com/python/cpython/v{}/Doc/license.rst'
                            .format(platform.python_version()), 'dist/licenses/Python-incorporated-software.txt')
 
-# Create ZIP file
 shutil.make_archive('instaloader-{}-windows-standalone'.format(os.getenv('VERSION_TAG')), 'zip', 'dist')
