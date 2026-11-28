@@ -23,7 +23,8 @@ Download Posts in a Specific Period
 To only download Instagram pictures (and metadata) that are within a specific
 period, you can simply use :func:`~itertools.dropwhile` and
 :func:`~itertools.takewhile` from :mod:`itertools` on a generator that returns
-Posts in **exact chronological order**, such as :meth:`Profile.get_posts`.
+posts in **newest-first order**. :meth:`Profile.get_posts` follows the
+visible grid; pinned or reordered posts can fall outside this assumption.
 
 .. literalinclude:: codesnippets/121_since_until.py
 
@@ -42,8 +43,8 @@ are inserted into an otherwise chronological order, such as a Hashtag feed.
 Likes of a Profile / Ghost Followers
 ------------------------------------
 
-To obtain a list of your inactive followers, i.e. followers that did not like
-any of your pictures, you can use this approach.
+This compares visible followers with the users found in the visible likes
+lists. Absence from those lists does not prove inactivity.
 
 .. literalinclude:: codesnippets/120_ghost_followers.py
 
@@ -56,10 +57,8 @@ Discussed in :issue:`120`.
 Track Deleted Posts
 -------------------
 
-This script uses Instaloader to obtain a list of currently-online Instagram and
-compares it with the set of posts that you already have downloaded.  It outputs
-a list of posts which are online but not offline (i.e. not yet downloaded) and a
-list of posts which are offline but not online (i.e. deleted in the profile).
+Compare locally saved posts with those visible on the profile grid. A post
+listed as “Deleted” was not observed; the script cannot establish deletion.
 
 .. literalinclude:: codesnippets/56_track_deleted.py
 
@@ -71,7 +70,7 @@ Discussed in :issue:`56`.
 Only one Post per User
 ----------------------
 
-To download only the single most recent post per user within a hashtag feed,
+To download only the first observed post per user within a hashtag feed,
 this snippet uses a :class:`set` that contains the users of whom a post has
 already been downloaded. For each post, it checks whether the post's creator is
 already contained in that set. If not, the post is downloaded from Instagram and
@@ -87,7 +86,8 @@ Discussed in :issue:`113`.
 Top X Posts of User
 -------------------
 
-With Instaloader, it is easy to download the few most-liked pictures of a user.
+This ranks the posts returned by the profile grid by likes plus comments.
+The number selected is a percentage of the profile’s media count.
 
 .. literalinclude:: codesnippets/194_top_x_of_user.py
 
@@ -96,9 +96,7 @@ Discussed in :issue:`194`.
 Metadata JSON Files
 -------------------
 
-The JSON files Instaloader saves along with each Post contain all the metadata
-that has been retrieved from Instagram while downloading the picture and
-associated required information.
+The JSON file saved alongside a post contains its collected metadata.
 
 With `jq <https://stedolan.github.io/jq/>`__, a command-line JSON processor, the
 metadata can be easily post-processed. For example, Instaloader's JSON files can
@@ -108,10 +106,6 @@ be pretty-formatted with:
 
    xzcat 2018-05-13_11-18-45_UTC.json.xz | jq .node
 
-However, Instaloader tries to do as few metadata requests as possible, so,
-depending on how Instaloader has been invoked, it may occur that these files do
-not contain the complete available metadata structure. Nevertheless, the file
-can be loaded into Instaloader with :func:`load_structure_from_file` and the
-required metadata then be accessed via the :class:`Post` or :class:`Profile`
-attributes, which trigger an Instagram request if that particular information is
-not present in the JSON file.
+Use :func:`load_structure_from_file` to load a saved :class:`Post` or
+:class:`Profile`. Looking up a missing attribute may revisit the page;
+the browser cannot recover metadata the page does not expose.

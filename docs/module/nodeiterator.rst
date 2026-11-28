@@ -26,7 +26,8 @@ Iterator :class:`NodeIterator` and a context manager
    :no-show-inheritance:
 
    A serializable representation of a :class:`NodeIterator` instance, saving
-   its iteration state.
+   its iteration state. A browser grid stores the observed links, not a server
+   cursor or a promise that every historical item was visible.
 
    It can be serialized and deserialized with :func:`save_structure_to_file`
    and :func:`load_structure_from_file`, as well as with :mod:`json` and

@@ -53,7 +53,7 @@ certain source::
       post = Post.from_shortcode(L.context, SHORTCODE)
 
 - :meth:`Profile.get_posts`
-   All media of a :class:`Profile`.
+   Posts visible on a :class:`Profile` grid.
 
 - :meth:`Profile.get_saved_posts`
    Media that the user marked as saved (:class:`Profile` must be own profile
@@ -76,8 +76,7 @@ metadata of a Profile. :class:`Profile` instances can be created with:
      profile = Profile.from_username(L.context, USERNAME)
 
 - :meth:`Profile.from_id`
-   given its User ID. This allows to easily lookup a Profile's username given
-   its ID::
+   Look up a profile by ID after this context has observed its username::
 
       Profile.from_id(L.context, USERID).username
 

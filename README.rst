@@ -40,7 +40,8 @@
 contain this backend. CLI downloads and Python models read the pages displayed
 by Camoufox Firefox. They do not replay upstream GraphQL or mobile API requests.
 Session files and archive formats are retained; UI visibility determines which
-items can be discovered. See ``docs/installation.rst`` for limits and offline tests.
+items can be discovered. See the `installation guide <docs/installation.rst>`__
+for limits and offline tests.
 
 **Instaloader**
 
@@ -52,7 +53,7 @@ items can be discovered. See ``docs/installation.rst`` for limits and offline te
 - allows **fine-grained customization** of filters and where to store
   downloaded media,
 
-- automatically **resumes previously-interrupted** download iterations.
+- **resumes interrupted downloads** for supported targets.
 
 ::
 
@@ -61,7 +62,7 @@ items can be discovered. See ``docs/installation.rst`` for limits and offline te
                 [--login YOUR-USERNAME] [--fast-update]
                 profile | "#hashtag" | :stories | :feed | :saved
 
-`Instaloader Documentation <https://instaloader.github.io/>`__
+`Upstream Instaloader Documentation <https://instaloader.github.io/>`__
 
 
 How to Automatically Download Pictures from Instagram
@@ -106,7 +107,7 @@ When logging in, Instaloader **stores the session cookies** in a file in your
 configuration directory. A later ``--login`` can reuse a valid session
 without prompting. Use ``--sessionfile`` to choose a different path.
 
-`Instaloader Documentation <https://instaloader.github.io/basic-usage.html>`__
+`Basic usage for this branch <docs/basic-usage.rst>`__
 
 Contributing
 ------------

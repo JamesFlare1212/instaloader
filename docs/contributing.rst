@@ -61,7 +61,7 @@ Writing Code or Improving the Documentation
 Improvements of the Instaloader source or its documentation can be proposed as a
 `Pull Request <https://github.com/instaloader/instaloader/pulls>`__.
 
-- Please base your Pull Request on
+- For contributions to the upstream project, base your Pull Request on
 
   - ``master``, which will be released with the next minor release, if it is
 

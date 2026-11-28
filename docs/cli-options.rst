@@ -7,15 +7,7 @@ Instaloader is invoked with::
 
    $ instaloader [options] target [target ...]
 
-where ``target`` is a ``profile``, a ``"#hashtag"``, ``@profile`` (all profiles
-that *profile* is following), ``%location ID``, or if logged in ``:feed`` (pictures from your
-feed), ``:stories`` (stories of your followees) or ``:saved`` (collection of
-posts marked as saved).
-
-Here we explain the additional options that can be given to Instaloader to
-customize its behavior.  For an
-introduction on how to use Instaloader, see
-:ref:`download-pictures-from-instagram`.
+See :ref:`what-to-download` for examples of targets.
 
 To get a list of all flags, their abbreviations and
 their descriptions, you may also run::
@@ -33,7 +25,7 @@ stores all posts along with the pictures' captions there.
    :end-before: targets-end
 
 - ``filename.json[.xz]``
-   Re-Download the given object
+   Re-download the stored Post or StoryItem. Profile JSON files are not download targets.
 
 - ``+args.txt``
    Read targets (and options) from given text file. See :option:`+args.txt`.
@@ -59,15 +51,12 @@ What to Download of each Post
 
 .. option:: --geotags, -G
 
-   Download geotags when available. Geotags are stored as a text file with
-   the location's name and a Google Maps link. This requires an additional
-   request to the Instagram server for each picture. Requires :ref:`login<login>`.
+   Save the location name from the post metadata, with a Google Maps link
+   when coordinates are present. The CLI warns if used without :ref:`login<login>`.
 
 .. option:: --comments, -C
 
-   Download and update comments for each post. This requires an additional
-   request to the Instagram server for each post, which is why it is disabled by
-   default. Requires :ref:`login<login>`.
+   Download and update comments exposed by the post page. Disabled by default.
 
 .. option:: --no-captions
 
@@ -148,9 +137,8 @@ Which Posts to Download
 
 .. option:: --fast-update, -F
 
-   For each target, stop when encountering the first already-downloaded picture.
-   This flag is recommended when you use Instaloader to update your personal
-   Instagram archive.
+   Stop a download loop at an already-downloaded item. For regular profile
+   posts and Reels, the first three posts may be pinned and do not trigger a stop.
 
 .. option:: --latest-stamps [STAMPSFILE]
 
@@ -159,13 +147,11 @@ Which Posts to Download
    media newer than the last download is fetched. This allows updating your
    personal Instagram archive while emptying the target directories.
 
-   Only works for media associated with a specific profile, and that is returned
-   in chronological order: profile posts, profile stories, profile IGTV posts
-   and profile tagged posts.
+   Applies to profile posts, stories, Reels, IGTV and tagged posts. The
+   browser grid need not contain every historical post.
 
-   By default, the information is stored in
-   ``~/.config/instaloader/latest-stamps.ini``, but you can specify an
-   alternative location.
+   Defaults to ``latest-stamps.ini`` in the same configuration directory as
+   :option:`--sessionfile`.
 
    .. versionadded:: 4.8
 
@@ -212,9 +198,9 @@ Instead of :option:`--login`, it is possible to use
    This method requires the `browser_cookie3 <https://github.com/borisbabic/browser_cookie3>`__ library.
    By default, cookies are loaded from the browser's main profile, but you can specify a custom cookie file using :option:`--cookiefile`.
 
-   Since :option:`--load-cookies` and :option:`--login` are alternative ways to acquire a session, they cannot be used together when initially acquiring a session.
+   Since :option:`--load-cookies` and :option:`--login` are alternative ways to acquire a session, they cannot be used together.
 
-   Supported browsers: Arc, Brave, Chrome, Chromium, Edge, Firefox, LibreWolf, Opera, Opera_GX, Safari, and Vivaldi.
+   Supported browsers: Brave, Chrome, Chromium, Edge, Firefox, LibreWolf, Opera, Opera_GX, Safari, and Vivaldi.
 
    Once logged in via browser cookies, Instaloader saves the session, allowing you to use :option:`--login` in subsequent runs.
 
@@ -223,14 +209,15 @@ Instead of :option:`--login`, it is possible to use
 .. option:: --cookiefile COOKIE-FILE, -B COOKIE-FILE
 
    Specifies a cookie file path for :option:`--load-cookies` to load cookies from a particular browser profile.
-   This option must be used together with :option:`--load-cookies` and does not work on its own.
+   Without :option:`--load-cookies` it has no effect.
 
    .. versionadded:: 4.11
 
 .. option:: --sessionfile SESSIONFILE, -f SESSIONFILE
 
-   Path for loading and storing session key file.  Defaults to
-   ``~/.config/instaloader/session-YOUR-USERNAME``.
+   Path for loading and storing session cookies. The default filename is
+   ``session-YOUR-USERNAME`` in ``$XDG_CONFIG_HOME/instaloader`` (normally
+   ``~/.config/instaloader``) or ``%LOCALAPPDATA%\Instaloader`` on Windows.
 
 .. option:: --password YOUR-PASSWORD, -p YOUR-PASSWORD
 
@@ -287,7 +274,7 @@ How to Download
 
    Resuming an interrupted download is supported for the following targets:
     - Profile posts,
-    - Profile IGTV posts (:option:`--igtv`),
+    - Profile Reels (:option:`--reels`) and IGTV posts (:option:`--igtv`),
     - Profile tagged posts (:option:`--tagged`),
     - Saved posts (``:saved``),
     - Hashtags.
@@ -311,14 +298,12 @@ How to Download
 
 .. option:: --user-agent USER_AGENT
 
-   User Agent to use for HTTP requests. Per default, Instaloader pretends being
-   Chrome/142 on Linux.
+   Override the user agent. By default Camoufox uses its native Firefox user agent.
 
 .. option:: --max-connection-attempts N
 
-   Maximum number of connection attempts until a request is aborted. Defaults
-   to ``3``. If a connection fails, it can be manually skipped by hitting
-   :kbd:`Control-c`. Set this to ``0`` to retry infinitely.
+   Maximum attempts for retryable media transfers. Defaults to ``3``. During a
+   retry, press :kbd:`Control-c` to skip the transfer.
 
 .. option:: --request-timeout N
 
@@ -342,7 +327,7 @@ How to Download
 
 .. option:: --no-iphone
 
-   Do not attempt to download iPhone version of images and videos.
+   Accepted for compatibility. The browser backend never calls the mobile API.
 
    .. versionadded:: 4.8
 

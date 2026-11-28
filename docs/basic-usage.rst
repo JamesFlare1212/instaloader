@@ -343,6 +343,9 @@ Different exit codes are used to indicate different kinds of error:
   Interrupted by the user. Happens when the user presses Control-C or
   sends SIGINT to the process.
 
+99
+  Unexpected Instaloader error not handled by a more specific exit code.
+
 .. _instaloader-as-cronjob:
 
 Instaloader as Cronjob
