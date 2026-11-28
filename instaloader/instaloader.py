@@ -333,6 +333,12 @@ class Instaloader:
     def __repr__(self):
         return f"<Instaloader context={self.context}>"
 
+    def __already_downloaded(self, path: str) -> bool:
+        if not os.path.isfile(path):
+            return False
+        self.context.log(path + ' exists', end=' ', flush=True)
+        return True
+
     @_retry_on_connection_error
     def download_pic(self, filename: str, url: str, mtime: datetime,
                      filename_suffix: Optional[str] = None) -> bool:
@@ -343,8 +349,7 @@ class Instaloader:
         urlmatch = re.search('\\.[a-z0-9]*\\?', url)
         file_extension = url[-3:] if urlmatch is None else urlmatch.group(0)[1:-1]
         nominal_filename = filename + '.' + file_extension
-        if os.path.isfile(nominal_filename):
-            self.context.log(nominal_filename + ' exists', end=' ', flush=True)
+        if self.__already_downloaded(nominal_filename):
             return False
         resp = self.context.get_raw(url)
         if 'Content-Type' in resp.headers and resp.headers['Content-Type']:
@@ -353,8 +358,7 @@ class Instaloader:
             filename += header_extension
         else:
             filename = nominal_filename
-        if filename != nominal_filename and os.path.isfile(filename):
-            self.context.log(filename + ' exists', end=' ', flush=True)
+        if filename != nominal_filename and self.__already_downloaded(filename):
             return False
         self.context.write_raw(resp, filename)
         os.utime(filename, (datetime.now().timestamp(), mtime.timestamp()))
@@ -697,22 +701,15 @@ class Instaloader:
         :return: True if something was downloaded, False otherwise, i.e. file was already there
         """
 
-        def _already_downloaded(path: str) -> bool:
-            if not os.path.isfile(path):
-                return False
-            else:
-                self.context.log(path + ' exists', end=' ', flush=True)
-                return True
-
         def _all_already_downloaded(path_base, is_videos_enumerated) -> bool:
             if '{filename}' in self.filename_pattern:
                 return False
             for idx, is_video in is_videos_enumerated:
                 if self.download_pictures and (not is_video or self.download_video_thumbnails):
-                    if not _already_downloaded("{0}_{1}.jpg".format(path_base, idx)):
+                    if not self.__already_downloaded("{0}_{1}.jpg".format(path_base, idx)):
                         return False
                 if is_video and self.download_videos:
-                    if not _already_downloaded("{0}_{1}.mp4".format(path_base, idx)):
+                    if not self.__already_downloaded("{0}_{1}.mp4".format(path_base, idx)):
                         return False
             return True
 
@@ -754,12 +751,12 @@ class Instaloader:
                     downloaded = False
         elif post.typename == 'GraphImage':
             if self.download_pictures:
-                downloaded = (not _already_downloaded(filename + ".jpg") and
+                downloaded = (not self.__already_downloaded(filename + ".jpg") and
                               self.download_pic(filename=filename, url=post.url, mtime=post.date_local))
         elif post.typename == 'GraphVideo':
             if self.download_pictures and self.download_video_thumbnails:
                 with self.context.error_catcher("Video thumbnail of {}".format(post)):
-                    downloaded = (not _already_downloaded(filename + ".jpg") and
+                    downloaded = (not self.__already_downloaded(filename + ".jpg") and
                                   self.download_pic(filename=filename, url=post.url, mtime=post.date_local))
         else:
             self.context.error("Warning: {0} has unknown typename: {1}".format(post, post.typename))
@@ -769,7 +766,7 @@ class Instaloader:
             self.save_caption(filename=filename, mtime=post.date_local, caption=metadata_string)
 
         if post.is_video and self.download_videos:
-            downloaded &= (not _already_downloaded(filename + ".mp4") and
+            downloaded &= (not self.__already_downloaded(filename + ".mp4") and
                            self.download_pic(filename=filename, url=post.video_url, mtime=post.date_local))
 
         if self.download_geotags and post.location:
@@ -867,13 +864,6 @@ class Instaloader:
         :return: True if something was downloaded, False otherwise, i.e. file was already there
         """
 
-        def _already_downloaded(path: str) -> bool:
-            if not os.path.isfile(path):
-                return False
-            else:
-                self.context.log(path + ' exists', end=' ', flush=True)
-                return True
-
         date_local = item.date_local
         dirname = _PostPathFormatter(item, self.sanitize_paths).format(self.dirname_pattern, target=target)
         filename_template = os.path.join(dirname, self.format_filename(item, target=target))
@@ -884,12 +874,12 @@ class Instaloader:
             video_url = item.video_url
             if video_url:
                 filename = self.__prepare_filename(filename_template, lambda: str(video_url))
-                downloaded |= (not _already_downloaded(filename + ".mp4") and
+                downloaded |= (not self.__already_downloaded(filename + ".mp4") and
                                self.download_pic(filename=filename, url=video_url, mtime=date_local))
             else:
                 video_url_fetch_failed = True
         if video_url_fetch_failed or not item.is_video or self.download_video_thumbnails is True:
-            downloaded = (not _already_downloaded(filename + ".jpg") and
+            downloaded = (not self.__already_downloaded(filename + ".jpg") and
                           self.download_pic(filename=filename, url=item.url, mtime=date_local))
         metadata_string = _ArbitraryItemFormatter(item).format(self.storyitem_metadata_txt_pattern).strip()
         if metadata_string:
