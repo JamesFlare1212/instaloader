@@ -104,7 +104,7 @@ def _retry_on_connection_error(func: Callable) -> Callable:
                     instaloader.context.do_sleep()
                 return func(instaloader, *args, **kwargs)
             except (urllib3.exceptions.HTTPError, requests.exceptions.RequestException, ConnectionException) as err:
-                error_string = "{}({}): {}".format(func.__name__, ', '.join([repr(arg) for arg in args]), err)
+                error_string = f'{func.__name__}: {type(err).__name__} during media transfer'
                 if attempt == instaloader.context.max_connection_attempts:
                     raise ConnectionException(error_string) from None
                 instaloader.context.error(error_string + " [retrying; skip with ^C]", repeat_at_end=False)

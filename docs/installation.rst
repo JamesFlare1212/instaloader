@@ -28,8 +28,12 @@ to a blank page between visits so the previous page does not keep running.
 Changing session or connection settings can replace a tab; login and identity
 checks have their own temporary windows. Closing the loader closes its tabs.
 
-Existing session files, media filenames and JSON/XZ containers keep their
-formats. New iterators freeze lists of observed page links, not server-side
+Legacy session files are readable. New session files keep the legacy name/value
+record first for backward compatibility and append cookie scope information for
+this backend. A bare legacy dictionary has no domain information; its cookies
+are restored for HTTPS on ``www.instagram.com`` only. Prefer importing cookies
+from the browser to retain their available domain, path and expiry attributes.
+Media filenames and JSON/XZ containers are unchanged. New iterators freeze lists of observed page links, not server-side
 cursors. Do not resume an old API cursor as a browser snapshot.
 Use a context manager or call ``close()`` when finished with a loader. Cookies
 are scoped to each logical session. Media GET and HEAD use the current session;
@@ -39,12 +43,20 @@ Instagram session files. Explicitly anonymous sessions have their own context. C
 requests made by the page itself. Requests provides the cookie jar and media
 response interface, not an Instagram API client. Streamed downloads
 are spooled to a temporary file above 1 MiB before being handed to the caller.
+The download tab uses a locally fulfilled document at the media origin to stream
+bytes. It is not an Instagram content page. Neither this internal navigation nor
+its address as a Referer should reach the CDN: both the document and its fetches
+use the ``no-referrer`` policy. No substitute Instagram Referer is manufactured.
+Redirect hops are subject to the same media destination policy.
+
 Trust roots are managed by Firefox; ``requests``-style certificate paths and
 client-certificate overrides are not supported.
 
 ``test_login()`` opens the profile editor with the current session and reads the
 signed-in username from the page. It returns ``None`` if the username cannot be
-confirmed; it does not retry with the legacy GraphQL login check. This verifies
+confirmed on a normal page. A verification page, unexpected origin or an
+HTTP 401/403/429 at the editor stops login instead of prompting for credentials
+as if the session had simply expired. It does not retry with the legacy GraphQL login check. This verifies
 account identity, not access to other endpoints.
 
 The reader never sends hand-built GraphQL queries or calls the mobile API.

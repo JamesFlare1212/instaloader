@@ -87,7 +87,8 @@ def panel_links(page, panel):
 def read_view(page, path, select, scroll, viewer, timeout, fatal_codes, panel):
     view = View()
     blocked = False
-    origin = urlsplit(SITE).netloc
+    site = urlsplit(SITE)
+    hosts = {site.netloc, 'i.instagram.com'} if site.netloc == 'www.instagram.com' else {site.netloc}
 
     def accept(data):
         nonlocal blocked
@@ -101,8 +102,8 @@ def read_view(page, path, select, scroll, viewer, timeout, fatal_codes, panel):
 
     def observe(response):
         nonlocal blocked
-        hosts = {origin, 'i.instagram.com'} if origin == 'www.instagram.com' else {origin}
-        if urlsplit(response.url).netloc not in hosts:
+        url = urlsplit(response.url)
+        if url.scheme != site.scheme or url.netloc not in hosts:
             return
         if response.status in (401, 403, 429) or response.status in fatal_codes:
             blocked = True
@@ -119,7 +120,7 @@ def read_view(page, path, select, scroll, viewer, timeout, fatal_codes, panel):
 
     def check():
         location = urlsplit(page.url)
-        if (blocked or location.netloc != origin or
+        if (blocked or (location.scheme, location.netloc) != (site.scheme, site.netloc) or
                 location.path.startswith(('/accounts/login', '/challenge', '/checkpoint', '/accounts/suspended'))):
             raise AbortDownloadException('Login, verification, or access restriction on browser page; stopping.')
         actual = location.path.rstrip('/')
@@ -138,7 +139,7 @@ def read_view(page, path, select, scroll, viewer, timeout, fatal_codes, panel):
 
 
 def _read_document(page, path, select, scroll, viewer, timeout, panel, view, accept, check):
-    origin = urlsplit(SITE).netloc
+    site = urlsplit(SITE)
     try:
         response = page.goto(SITE + path, wait_until='domcontentloaded', timeout=timeout)
     except BrowserError as err:
@@ -176,7 +177,7 @@ def _read_document(page, path, select, scroll, viewer, timeout, panel, view, acc
         links = scope.locator('a[href]') if scope is not None else page.locator(selector)
         for url in links.evaluate_all('(els) => els.map(e => e.href)'):
             parsed = urlsplit(url)
-            if parsed.netloc == origin:
+            if (parsed.scheme, parsed.netloc) == (site.scheme, site.netloc):
                 view.links[parsed.path] = None
         if not scroll:
             break

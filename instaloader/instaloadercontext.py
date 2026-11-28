@@ -1,3 +1,4 @@
+import json
 import os
 import pickle
 import random
@@ -13,8 +14,17 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 import requests
 import requests.utils
 
-from .camoufoxtransport import CamoufoxTransport
+from . import browserpages
+from .camoufoxtransport import CamoufoxTransport, browser_cookie_records, cookie_jar_from_browser
 from .exceptions import *
+
+
+class _SessionReader(pickle.Unpickler):
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError('Session files may not contain executable objects.')
+
+
+_SESSION_SCOPE = b'\ninstaloader-cookie-scope-v1\n'
 
 
 def default_user_agent() -> str:
@@ -162,7 +172,7 @@ class InstaloaderContext:
 
     def load_session(self, username, sessiondata):
         session = self.get_anonymous_session()
-        session.cookies = requests.utils.cookiejar_from_dict(sessiondata)
+        session.cookies.update(sessiondata)
         self._session.close()
         self._session = session
         self.profile_id_cache.clear()
@@ -170,11 +180,29 @@ class InstaloaderContext:
 
     def save_session_to_file(self, sessionfile):
         """Not meant to be used directly, use :meth:`Instaloader.save_session_to_file`."""
-        pickle.dump(self.save_session(), sessionfile)
+        records = browser_cookie_records(self._session, browserpages.SITE)
+        # Upstream readers consume the first pickle only.
+        pickle.dump({c['name']: c['value'] for c in records}, sessionfile)
+        sessionfile.write(_SESSION_SCOPE + json.dumps(records).encode('utf-8'))
 
     def load_session_from_file(self, username, sessionfile):
         """Not meant to be used directly, use :meth:`Instaloader.load_session_from_file`."""
-        self.load_session(username, pickle.load(sessionfile))
+        legacy = _SessionReader(sessionfile).load()
+        if not isinstance(legacy, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                                  for k, v in legacy.items()):
+            raise InvalidArgumentException('Invalid session cookie dictionary.')
+        suffix = sessionfile.read()
+        if not suffix:
+            self.load_session(username, legacy)
+            return
+        if not suffix.startswith(_SESSION_SCOPE):
+            raise InvalidArgumentException('Unknown session cookie format.')
+        try:
+            records = json.loads(suffix[len(_SESSION_SCOPE):])
+            jar = cookie_jar_from_browser(records)
+        except (ValueError, TypeError, KeyError) as err:
+            raise InvalidArgumentException('Invalid session cookie scope.') from err
+        self.load_session(username, jar)
 
     def test_login(self) -> Optional[str]:
         """Not meant to be used directly, use :meth:`Instaloader.test_login`."""

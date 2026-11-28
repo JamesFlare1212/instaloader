@@ -3,6 +3,8 @@ import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+import pickle
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -11,8 +13,8 @@ import requests
 from playwright.sync_api import BrowserContext
 
 from instaloader import (AbortDownloadException, BadResponseException, Instaloader, InvalidArgumentException,
-                         Hashtag, Profile, TopSearchResults, TwoFactorAuthRequiredException)
-from instaloader.__main__ import _main
+                         Hashtag, LoginException, Profile, TopSearchResults, TwoFactorAuthRequiredException)
+from instaloader.__main__ import _main, get_cookies_from_instagram
 from instaloader.camoufoxtransport import _cookies
 
 
@@ -36,6 +38,7 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        self.server.posts.append(self.path)
         if self.path == '/form-login':
             self.reply(b'', status=303, headers=[('Location', '/accounts/login/two_factor/')])
         elif self.path == '/form-code':
@@ -58,11 +61,14 @@ class Fixture(BaseHTTPRequestHandler):
         records = []
         html = ''
         if path == '/accounts/edit/':
+            if 'sessionid=restricted' in cookie:
+                self.reply(b'Verification required', status=429); return
             if 'sessionid=fixture' not in cookie:
                 self.reply(b'', status=302, headers=[('Location', '/accounts/login/')]); return
             self.reply(b'<nav><a href="/fixture/">Profile</a></nav><main></main>'); return
         elif path == '/accounts/login/':
-            html = '<form action="/form-login" method="post"><input name="username"><input name="password" type="password"><button>Log in</button></form>'
+            action = origin.replace('127.0.0.1', 'localhost') + '/offsite' if self.server.offsite_form else '/form-login'
+            html = f'<form action="{action}" method="post"><input name="username"><input name="password" type="password"><button>Log in</button></form>'
         elif path == '/accounts/login/two_factor/':
             html = '<form action="/form-code" method="post"><input autocomplete="one-time-code" name="verificationCode"><button>Confirm</button></form>'
         elif path in ('/challenge/', '/welcome/'):
@@ -73,6 +79,11 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply(b'', status=429); return
         elif path in ('/asset.jpg', '/asset.mp4'):
             self.server.transfers.append((self.command, self.headers.get('Range'), cookie))
+            self.server.media_headers.append(dict(self.headers.items()))
+            if self.path.endswith('?redirect'):
+                self.reply(b'', status=302, headers=[('Location', '/asset.mp4')]); return
+            if self.path.endswith('?offsite'):
+                self.reply(b'', status=302, headers=[('Location', '/not-a-media-url')]); return
             headers = [('Set-Cookie', 'cdn_fixture=media; Path=/')] if self.path.endswith('?cdn-cookie') else []
             self.reply(MEDIA, 'image/jpeg' if path.endswith('jpg') else 'video/mp4', headers=headers); return
         elif path in ('/split/', '/prefixed/'):
@@ -160,6 +171,9 @@ class BrowserPagesTest(unittest.TestCase):
         self.ctx.load_session('fixture', {})
         self.server.seen = []
         self.server.transfers = []
+        self.server.media_headers = []
+        self.server.posts = []
+        self.server.offsite_form = False
         cookie = requests.cookies.create_cookie('sessionid', 'fixture', domain='127.0.0.1')
         cookie.domain_specified = False
         self.ctx._session.cookies.set_cookie(cookie)
@@ -258,6 +272,38 @@ class BrowserPagesTest(unittest.TestCase):
             self.assertEqual([c for p,c in self.server.seen if p == '/p/POST/'],
                              ['sessionid=fixture', 'sessionid=fixture', 'sessionid=fixture', ''])
 
+    def test_no_internal_referrer_or_injected_headers(self):
+        url = self.origin + '/asset.jpg'
+        self.ctx._session.headers.update({'Referer': 'https://example.invalid/private', 'X-Private': 'internal'})
+        other = url.replace('127.0.0.1', 'localhost')
+        with self.ctx.get_raw(url + '?redirect') as image:
+            self.assertEqual(image.content, MEDIA)
+            self.assertEqual([r.status_code for r in image.history], [302])
+        with self.ctx.head(url) as info:
+            self.assertEqual(info.status_code, 200)
+        with patch('instaloader.camoufoxtransport._media_url', lambda u: u == other):
+            with self.ctx.head(other) as info:
+                self.assertEqual(info.status_code, 200)
+        with self.assertRaises(InvalidArgumentException):
+            self.ctx.get_raw(url + '?offsite')
+        self.assertEqual([p for p, _ in self.server.seen],
+                         ['/asset.jpg', '/asset.mp4', '/asset.jpg', '/asset.jpg', '/asset.jpg'])
+        for h in self.server.media_headers:
+            names = {k.lower() for k in h}
+            self.assertFalse({'referer', 'x-private', 'authorization'} & names)
+            self.assertFalse(any('/.instaloader-' in value for value in h.values()))
+
+    def test_restricted_editor_and_untrusted_login_form(self):
+        cookie = requests.cookies.create_cookie('sessionid', 'restricted', domain='127.0.0.1')
+        cookie.domain_specified = False
+        self.ctx._session.cookies.set_cookie(cookie)
+        with self.assertRaises(LoginException):
+            self.loader.test_login()
+        self.server.offsite_form = True
+        with self.assertRaises(LoginException):
+            self.loader.login('demo', 'fixture-only')
+        self.assertFalse(self.server.posts)
+
     def test_login_and_access_gates(self):
         self.assertEqual(self.loader.test_login(), 'fixture')
         with self.assertRaises(AbortDownloadException):
@@ -311,8 +357,51 @@ class BrowserPagesTest(unittest.TestCase):
         self.assertEqual(self.ctx.username, 'fixture')
         self.assertEqual(self.loader.save_session()['sessionid'], 'fixture')
 
+    def test_import_only_scoped_site_cookies(self):
+        def scoped(host, path):
+            c = requests.cookies.create_cookie('login', path, domain=host, path=path,
+                                               secure=True, rest={'HTTPOnly': ''})
+            c.domain_specified = host.startswith('.')
+            return c
+        jar = [scoped('www.instagram.com', '/accounts'), scoped('.instagram.com', '/'),
+               scoped('instagram.com.example', '/'), scoped('.cdninstagram.com', '/')]
+        with patch('instaloader.__main__.browser_cookie3', create=True) as browsers:
+            browsers.firefox.return_value = jar
+            imported = get_cookies_from_instagram('instagram.com', 'firefox')
+        self.ctx._session.cookies.clear()
+        self.ctx.update_cookies(imported)
+        def records(host):
+            req = self.ctx._session.prepare_request(requests.Request('GET', 'https://' + host + '/'))
+            return list(_cookies(req))
+        self.assertEqual([(c['domain'], c['path']) for c in records('www.instagram.com')],
+                         [('www.instagram.com', '/accounts'), ('.instagram.com', '/')])
+        self.assertTrue(all(c['secure'] and c['httpOnly'] for c in records('www.instagram.com')))
+        self.assertEqual([c['domain'] for c in records('i.instagram.com')], ['.instagram.com'])
+        self.assertFalse(records('cdn.test'))
+
+    def test_session_file_scope_roundtrip(self):
+        self.ctx._session.cookies.clear()
+        for path in ('/', '/accounts/'):
+            cookie = requests.cookies.create_cookie('scoped', path, domain='127.0.0.1', path=path,
+                                                    rest={'SameSite': 'Strict', 'HTTPOnly': ''})
+            cookie.domain_specified = False
+            self.ctx._session.cookies.set_cookie(cookie)
+        self.ctx._session.cookies.set('cdn_secret', 'not-for-export', domain='other.test')
+        f = BytesIO()
+        self.ctx.save_session_to_file(f)
+        self.assertNotIn(b'not-for-export', f.getvalue())
+        f.seek(0)
+        self.assertIsInstance(pickle.load(f), dict)  # Legacy readers still read the first record.
+        f.seek(0)
+        self.ctx.load_session_from_file('fixture', f)
+        cookies = list(self.ctx._session.cookies)
+        self.assertEqual(sorted((c.path, c.value) for c in cookies), [('/', '/'), ('/accounts/', '/accounts/')])
+        self.assertTrue(all(not c.domain_specified and c.has_nonstandard_attr('HttpOnly') and
+                            c.get_nonstandard_attr('SameSite') == 'Strict' for c in cookies))
+
     def test_legacy_session_isolation(self):
-        self.ctx.load_session('saved', {'sessionid':'fixture'})
-        for host, expected in [('www.instagram.com',True), ('instagram.com.example',False), ('cdn.test',False)]:
+        self.ctx.load_session_from_file('saved', BytesIO(pickle.dumps({'sessionid': 'fixture'})))
+        for host, expected in [('www.instagram.com', True), ('i.instagram.com', False),
+                               ('instagram.com.example', False), ('cdn.test', False)]:
             req = self.ctx._session.prepare_request(requests.Request('GET', 'https://'+host+'/'))
             self.assertEqual(any(c['name']=='sessionid' for c in _cookies(req)), expected)

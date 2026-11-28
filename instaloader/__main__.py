@@ -9,6 +9,8 @@ from argparse import ArgumentParser, ArgumentTypeError, SUPPRESS
 from enum import IntEnum
 from typing import List, Optional
 
+from requests.cookies import RequestsCookieJar
+
 from . import (AbortDownloadException, BadCredentialsException, Instaloader, InstaloaderException,
                InvalidArgumentException, LoginException, Post, Profile, ProfileNotExistsException, StoryItem,
                TwoFactorAuthRequiredException, __version__, load_structure_from_file)
@@ -100,12 +102,12 @@ def get_cookies_from_instagram(domain: str, browser: str, cookie_file: Optional[
                                        "Supported browsers are Brave, Chrome, Chromium, Edge, Firefox, LibreWolf, "
                                        "Opera, Opera_GX, Safari and Vivaldi")
 
-    cookies = {}
+    cookies = RequestsCookieJar()
     browser_cookies = supported_browsers[browser](cookie_file=cookie_file, domain_name=domain)
 
     for cookie in browser_cookies:
         if cookie.domain.lstrip('.').lower() in (domain, 'www.' + domain) and not cookie.is_expired():
-            cookies[cookie.name] = cookie.value
+            cookies.set_cookie(cookie)
 
     if cookies:
         print(f"Cookies loaded successfully from {browser}")
@@ -482,6 +484,7 @@ def main():
                         version=__version__)
 
     args = parser.parse_args()
+    loader = None
     try:
         if (args.login is None and args.load_cookies is None) and (args.stories or args.stories_only):
             print("Login is required to download stories.", file=sys.stderr)
@@ -556,7 +559,6 @@ def main():
                           storyitem_filter_str=args.storyitem_filter,
                           browser=args.load_cookies,
                           cookiefile=args.cookiefile)
-        loader.close()
         if loader.has_stored_errors:
             exit_code = ExitCode.NON_FATAL_ERROR
     except InvalidArgumentException as err:
@@ -568,6 +570,9 @@ def main():
     except InstaloaderException as err:
         print("Fatal error: %s" % err)
         exit_code = ExitCode.UNEXPECTED_ERROR
+    finally:
+        if loader is not None:
+            loader.close()
     sys.exit(exit_code)
 
 

@@ -26,7 +26,7 @@ from .exceptions import BadResponseException, InvalidArgumentException, LoginExc
 
 _FETCH = '''async ({url, method, headers, timeout}) => {
     const response = await fetch(url, {
-        method, headers, redirect: 'manual', credentials: 'same-origin', cache: 'no-store',
+        method, headers, redirect: 'manual', credentials: 'same-origin', referrerPolicy: 'no-referrer',
         signal: timeout ? AbortSignal.timeout(timeout) : undefined
     });
     return response.body?.getReader() ?? null;
@@ -67,26 +67,89 @@ def _cookies(request):
         domain = cookie.domain.lstrip('.')
         if not domain:
             # Legacy session files store name/value pairs without a domain.
-            if host != 'instagram.com' and not host.endswith('.instagram.com'):
+            if host != 'www.instagram.com':
                 continue
-            domain = '.instagram.com'
-        elif host != domain and not (cookie.domain_specified and host.endswith('.' + domain)):
+            domain = host
+        elif host != domain and not (cookie.domain_specified and domain == 'instagram.com'
+                                     and host.endswith('.instagram.com')):
             continue
         else:
             domain = ('.' if cookie.domain_specified else '') + domain
         if not cookie.is_expired():
-            yield {'name': cookie.name, 'value': cookie.value or '', 'domain': domain,
-                   'path': cookie.path or '/', 'secure': cookie.secure or domain == '.instagram.com',
-                   'httpOnly': (cookie.name == 'sessionid' or
-                                bool(cookie.domain and cookie.has_nonstandard_attr('HttpOnly'))),
-                   'expires': cookie.expires if cookie.expires is not None else -1}
+            entry = {'name': cookie.name, 'value': cookie.value or '', 'domain': domain,
+                     'path': cookie.path or '/', 'secure': cookie.secure or not cookie.domain,
+                     'httpOnly': cookie.name == 'sessionid' or cookie.has_nonstandard_attr('HttpOnly')
+                     or cookie.has_nonstandard_attr('HTTPOnly'),
+                     'expires': cookie.expires if cookie.expires is not None else -1}
+            same_site = str(cookie.get_nonstandard_attr('SameSite', '')).capitalize()
+            if same_site in ('Strict', 'Lax', 'None'):
+                entry['sameSite'] = same_site
+            yield entry
+
+
+def browser_cookie_records(session, site):
+    return list(_cookies(session.prepare_request(requests.Request('GET', site))))
+
+
+def cookie_jar_from_browser(records):
+    host = urlsplit(browserpages.SITE).hostname
+    domains = {host, 'instagram.com'} if host == 'www.instagram.com' else {host}
+    jar = requests.cookies.RequestsCookieJar()
+    for c in records:
+        if c['domain'].lstrip('.') in domains:
+            jar.set_cookie(_browser_cookie(c))
+    return jar
+
+
+def _browser_cookie(cookie):
+    rest = {'HttpOnly': None} if cookie['httpOnly'] else {}
+    if cookie.get('sameSite'):
+        rest['SameSite'] = cookie['sameSite']
+    expiry = int(cookie['expires']) if cookie['expires'] > 0 else None
+    saved = requests.cookies.create_cookie(cookie['name'], cookie['value'], domain=cookie['domain'],
+                                           path=cookie['path'], secure=cookie['secure'], expires=expiry, rest=rest)
+    saved.domain_specified = cookie['domain'].startswith('.')
+    return saved
+
+
+def _account_origin(url):
+    site = urlsplit(browserpages.SITE)
+    actual = urlsplit(url)
+    return (actual.scheme, actual.netloc) == (site.scheme, site.netloc)
+
+
+def _check_account_url(url):
+    if not _account_origin(url) or urlsplit(url).path.startswith(('/challenge', '/checkpoint', '/accounts/suspended')):
+        raise LoginException('Unexpected account page or verification required; stopping.')
+
+
+def _check_account_response(response, page):
+    _check_account_url(page.url)
+    if not response or response.status in (401, 403, 429):
+        raise LoginException('Account page unavailable or verification required; stopping.')
+
+
+def _check_login_form(field):
+    if not field.evaluate('''(el, site) => {
+        if (location.origin !== new URL(site).origin) return false;
+        const form = el.form;
+        if (!form) return true;
+        const actions = [form.action, ...Array.from(form.elements)
+            .filter(control => control.hasAttribute('formaction')).map(control => control.formAction)];
+        return actions.every(action => new URL(action, location.href).origin === location.origin);
+    }''', browserpages.SITE):
+        raise LoginException('Refusing credentials for a cross-origin login form.')
 
 
 def _media_url(url):
-    parsed = urlsplit(url)
-    return (parsed.scheme == 'https' and not parsed.username and not parsed.password and parsed.port in (443, None)
-            and (parsed.hostname or '').endswith(('.cdninstagram.com', '.fbcdn.net'))
-            and not {'bytestart', 'byteend'}.intersection(parse_qs(parsed.query)))
+    try:
+        parsed = urlsplit(url)
+        trusted = (parsed.scheme == 'https' and parsed.username is None and parsed.password is None
+                   and parsed.port in (443, None)
+                   and (parsed.hostname or '').endswith(('.cdninstagram.com', '.fbcdn.net')))
+    except ValueError:
+        return False
+    return trusted and not {'bytestart', 'byteend'}.intersection(parse_qs(parsed.query, keep_blank_values=True))
 
 
 def _proxy(url):
@@ -214,7 +277,7 @@ class CamoufoxTransport:
 
     def _session_tab(self, session, user_agent, verify, proxy, *, media=False):
         browser = self._get_browser()
-        cookies = list(_cookies(session.prepare_request(requests.Request('GET', browserpages.SITE))))
+        cookies = browser_cookie_records(session, browserpages.SITE)
         key = (session, cookies, proxy, verify, user_agent)
         return self._tabs.use(browser, key, cookies=cookies, media=media, proxy=_proxy(proxy), locale='en-US',
                               ignore_https_errors=not verify, user_agent=user_agent)
@@ -241,15 +304,7 @@ class CamoufoxTransport:
             for cookie in list(session.cookies):
                 if not cookie.domain or cookie.domain.lstrip('.') in domains:
                     session.cookies.clear(cookie.domain, cookie.path, cookie.name)
-            for cookie in self._tabs.context.cookies():
-                if cookie['domain'].lstrip('.') not in domains:
-                    continue
-                expiry = int(cookie['expires']) if cookie['expires'] > 0 else None
-                saved = requests.cookies.create_cookie(cookie['name'], cookie['value'], domain=cookie['domain'],
-                                                       path=cookie['path'], secure=cookie['secure'], expires=expiry,
-                                                       rest={'HttpOnly': None} if cookie['httpOnly'] else {})
-                saved.domain_specified = cookie['domain'].startswith('.')
-                session.cookies.set_cookie(saved)
+            session.cookies.update(cookie_jar_from_browser(self._tabs.context.cookies()))
             updated = session.prepare_request(requests.Request('GET', request.url))
             self._tabs.key = (session, list(_cookies(updated)), proxy, settings['verify'], user_agent)
             return result
@@ -272,34 +327,40 @@ class CamoufoxTransport:
                 if code is None:
                     page = ctx.new_page()
                     page.set_default_timeout(min(timeout * 1000, 30000))
-                    page.goto(browserpages.SITE + '/accounts/login/', wait_until='domcontentloaded')
-                    if urlsplit(page.url).netloc != urlsplit(browserpages.SITE).netloc:
-                        raise LoginException('Login form redirected away from Instagram.')
-                    page.locator('input[autocomplete=username], input[name=username]').first.fill(username)
-                    page.locator('input[type=password]').fill(password)
-                    page.locator('input[type=password]').press('Enter')
+                    response = page.goto(browserpages.SITE + '/accounts/login/', wait_until='domcontentloaded')
+                    _check_account_response(response, page)
+                    if not response.ok or urlsplit(page.url).path.rstrip('/') != '/accounts/login':
+                        raise LoginException('Browser did not display the login form.')
+                    account = page.locator('input[autocomplete=username], input[name=username]').first
+                    secret = page.locator('input[type=password]')
+                    _check_login_form(account)
+                    _check_login_form(secret)
+                    account.fill(username)
+                    secret.fill(password)
+                    secret.press('Enter')
                 else:
                     page = ctx.pages[-1]
-                    if urlsplit(page.url).netloc != urlsplit(browserpages.SITE).netloc:
-                        raise LoginException('Verification form redirected away from Instagram.')
+                    if not _account_origin(page.url) or not urlsplit(page.url).path.startswith('/accounts/login/'):
+                        raise LoginException('Unexpected verification page.')
                     field = page.locator('input[autocomplete=one-time-code], input[name=verificationCode]').first
+                    _check_login_form(field)
                     field.fill(code)
                     field.press('Enter')
                 pending = 'input[autocomplete=one-time-code], input[name=verificationCode]'
                 page.wait_for_function('''field => !location.pathname.startsWith('/accounts/login') ||
                     (field && (location.pathname.includes('two_factor') || document.querySelector(field)))''',
                                        arg=pending if code is None else '', timeout=min(timeout * 1000, 30000))
+                _check_account_url(page.url)
                 if code is None and ('two_factor' in page.url or page.locator(pending).count()):
                     raise TwoFactorAuthRequiredException('Enter the code requested by the browser login form.')
-                if urlsplit(page.url).path.startswith(('/challenge', '/checkpoint')):
-                    raise LoginException('Verification required; complete it manually in your browser.')
                 if not any(c['name'] == 'sessionid' and c['value'] for c in ctx.cookies([browserpages.SITE])):
                     raise LoginException('Browser login was not confirmed.')
-                page.goto(_PROFILE_EDITOR, wait_until='domcontentloaded')
+                response = page.goto(_PROFILE_EDITOR, wait_until='domcontentloaded')
+                _check_account_response(response, page)
                 account = page.wait_for_function(_EDITOR_USERNAME, arg=_PROFILE_EDITOR, timeout=10000).json_value()
                 if not account['username']:
                     raise LoginException('Browser did not confirm the signed-in username.')
-                cookies = {c['name']: c['value'] for c in ctx.cookies([browserpages.SITE])}
+                cookies = cookie_jar_from_browser(ctx.cookies())
             except TwoFactorAuthRequiredException:
                 raise
             except BaseException:
@@ -339,7 +400,8 @@ class CamoufoxTransport:
             page = context.new_page()
             millis = int(timeout * 1000) if timeout else 30000
             response = page.goto(_PROFILE_EDITOR, wait_until='domcontentloaded', timeout=millis)
-            if not response or not response.ok:
+            _check_account_response(response, page)
+            if not response.ok:
                 return None
             try:
                 result = page.wait_for_function(_EDITOR_USERNAME, arg=_PROFILE_EDITOR, timeout=min(millis, 10000))
@@ -378,8 +440,10 @@ class CamoufoxTransport:
 
             def dispatch(route):
                 if route.request.url == document and route.request.is_navigation_request():
-                    route.fulfill(content_type='text/html', body='<!doctype html><link rel="icon" href="data:,">')
-                elif route.request.resource_type == 'fetch' and route.request.url == request.url.split('#')[0]:
+                    route.fulfill(content_type='text/html', headers={'Referrer-Policy': 'no-referrer'},
+                                  body='<!doctype html><link rel="icon" href="data:,">')
+                elif (route.request.resource_type == 'fetch' and route.request.method == request.method and
+                      route.request.url == request.url.split('#')[0]):
                     route.continue_()
                 else:
                     route.abort()
