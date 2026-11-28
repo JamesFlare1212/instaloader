@@ -49,9 +49,6 @@ items can be discovered. See ``docs/installation.rst`` for limits and offline te
 
 - downloads **comments, geotags and captions** of each post,
 
-- automatically **detects profile name changes** and renames the target
-  directory accordingly,
-
 - allows **fine-grained customization** of filters and where to store
   downloaded media,
 
@@ -70,8 +67,7 @@ items can be discovered. See ``docs/installation.rst`` for limits and offline te
 How to Automatically Download Pictures from Instagram
 -----------------------------------------------------
 
-To **download all pictures and videos of a profile**, as well as the
-**profile picture**, do
+To download the **visible profile posts** and **profile picture**, run
 
 ::
 
@@ -80,14 +76,14 @@ To **download all pictures and videos of a profile**, as well as the
 where ``profile`` is the name of a profile you want to download. Instead
 of only one profile, you may also specify a list of profiles.
 
-To later **update your local copy** of that profiles, you may run
+To **update your local copy**, run
 
 ::
 
     instaloader --fast-update profile [profile ...]
 
-If ``--fast-update`` is given, Instaloader stops when arriving at the
-first already-downloaded picture.
+With ``--fast-update``, an already-downloaded post stops the profile update
+after the first three posts, which may be pinned.
 
 Alternatively, you can use ``--latest-stamps`` to have Instaloader store
 the time each profile was last downloaded and only download newer media:
@@ -99,10 +95,6 @@ the time each profile was last downloaded and only download newer media:
 With this option it's possible to move or delete downloaded media and still keep
 the archive updated.
 
-When updating profiles, Instaloader
-automatically **detects profile name changes** and renames the target directory
-accordingly.
-
 Instaloader can also be used to **download private profiles**. To do so,
 invoke it with
 
@@ -111,9 +103,8 @@ invoke it with
     instaloader --login=your_username profile [profile ...]
 
 When logging in, Instaloader **stores the session cookies** in a file in your
-temporary directory, which will be reused later the next time ``--login``
-is given.  So you can download private profiles **non-interactively** when you
-already have a valid session cookie file.
+configuration directory. A later ``--login`` can reuse a valid session
+without prompting. Use ``--sessionfile`` to choose a different path.
 
 `Instaloader Documentation <https://instaloader.github.io/basic-usage.html>`__
 

@@ -19,39 +19,14 @@ their captions and other metadata from Instagram.
    :start-after: badges-start
    :end-before: badges-end
 
-With `Python <https://www.python.org/>`__ installed, do::
+Install the Camoufox branch from this checkout:
 
-    $ pip3 install instaloader
+.. include:: ../README.rst
+   :start-after: badges-end
+   :end-before: **Camoufox branch.**
 
-    $ instaloader profile [profile ...]
-
-See :ref:`install` for more options on how to install Instaloader.
-
-**Instaloader**
-
-- downloads **public and private profiles, hashtags, user stories,
-  feeds and saved media**,
-
-- downloads **comments, geotags and captions** of each post,
-
-- automatically **detects profile name changes** and renames the target
-  directory accordingly,
-
-- allows **fine-grained customization** of filters and where to store
-  downloaded media,
-
-- automatically **resumes previously-interrupted** download iterations,
-
-- is free `open source <https://github.com/instaloader/instaloader>`__
-  software written in Python.
-
-::
-
-    instaloader [--comments] [--geotags]
-                [--stories] [--highlights] [--tagged] [--reels] [--igtv]
-                [--login YOUR-USERNAME] [--fast-update]
-                profile | "#hashtag" | %location_id |
-                :stories | :feed | :saved
+The upstream PyPI distribution does not contain this backend. See :ref:`install`
+for platform requirements and the limits of browser-visible data.
 
 See :ref:`download-pictures-from-instagram` for a detailed introduction on how
 to use Instaloader to download pictures from Instagram.

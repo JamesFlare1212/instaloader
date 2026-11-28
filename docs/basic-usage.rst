@@ -18,8 +18,7 @@ you do not have Instaloader installed yet, see :ref:`install`.
 Basic Usage
 ^^^^^^^^^^^
 
-To **download all pictures and videos of a profile**, as well as the
-**profile picture**, do
+To download the **posts visible on a profile** and its **profile picture**, run
 
 ::
 
@@ -28,14 +27,14 @@ To **download all pictures and videos of a profile**, as well as the
 where ``profile`` is the name of a profile you want to download. Instead
 of only one profile, you may also specify a list of profiles.
 
-To later **update your local copy** of that profiles, you may run
+To later **update your local copy**, run
 
 ::
 
     instaloader --fast-update profile [profile ...]
 
-If :option:`--fast-update` is given, Instaloader stops when arriving at the
-first already-downloaded picture.
+With :option:`--fast-update`, an already-downloaded post stops the profile
+update after the first three posts, which may be pinned.
 
 Alternatively, you can use :option:`--latest-stamps` to have Instaloader store
 the time each profile was last downloaded and only download newer media:
@@ -47,10 +46,6 @@ the time each profile was last downloaded and only download newer media:
 With this option it's possible to move or delete downloaded media and still keep
 the archive updated.
 
-When updating profiles, Instaloader
-automatically **detects profile name changes** and renames the target directory
-accordingly.
-
 Instaloader can also be used to **download private profiles**. To do so,
 invoke it with
 
@@ -59,9 +54,8 @@ invoke it with
     instaloader --login=your_username profile [profile ...]
 
 When logging in, Instaloader **stores the session cookies** in a file in your
-home directory, which will be reused later the next time :option:`--login`
-is given.  So you can download private profiles **non-interactively** when you
-already have a valid session cookie file.
+configuration directory (see :option:`--sessionfile`). A later :option:`--login`
+can reuse a valid session without prompting.
 
 .. _what-to-download:
 
@@ -75,8 +69,8 @@ Instaloader supports the following targets:
 - ``profile``
    Public profile, or private profile with :ref:`login<login>`.
 
-   If an already-downloaded profile has been renamed, Instaloader automatically
-   finds it by its unique ID and renames the folder accordingly.
+   A stored numeric ID alone cannot locate a renamed account. The current
+   session must already have observed the new username.
 
    Besides the profile's posts, its current profile picture is downloaded. For
    each profile you download,
@@ -138,11 +132,10 @@ Instaloader goes through all media matching the specified targets and
 downloads the pictures and videos and their captions. You can specify
 
 - :option:`--comments`
-   also **download comments** of each post,
+   save comments exposed by the post page;
 
 - :option:`--geotags`
-   **download geotags** of each post and save them as
-   Google Maps link (requires :ref:`login<login>`),
+   save the location name when available, with a map link if coordinates are present.
 
 For a reference of all supported command line options, see
 :ref:`command-line-options`.
@@ -367,9 +360,7 @@ the given targets::
 
    instaloader --login=your_username --quiet target [...]
 
-Instaloader saves the session file to
-``~/.config/instaloader/session-YOUR-USERNAME``. See
-:option:`--sessionfile` option for how to override this path.
+See :option:`--sessionfile` for the default location and how to override it.
 
 Programming Instaloader
 ^^^^^^^^^^^^^^^^^^^^^^^

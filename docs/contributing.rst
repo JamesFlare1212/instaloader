@@ -90,11 +90,12 @@ Improvements of the Instaloader source or its documentation can be proposed as a
      pylint instaloader
      mypy -m instaloader
 
-- Improvements to the documentation are very welcome. The documentation is
-  created with `Sphinx <https://www.sphinx-doc.org/en/2.0/>`__, version 2,
-  and can be build locally using::
+- Build the documentation from a checkout with release tags:
 
-     make -C docs html
+  .. literalinclude:: README.md
+     :language: sh
+     :start-after: ```sh
+     :end-before: ```
 
 - Feel free to create an issue to make sure someone from the Instaloader team
   agrees that the change might be an improvement, or if you want to discuss
@@ -118,11 +119,9 @@ Proposing Features
 
 .. goal-start
 
-Instaloader's goal is to mimic the browser's behavior to access the data that
-is available through the Instagram web interface, pack this data into complete
-and easily-(re)usable python objects, and provide a user interface for the most
-common downloading and metadata collection tasks, without changing any of the
-online data.
+This branch reads data exposed by the Instagram web interface and makes it
+available as Python objects and through the command line. Opening the Stories
+viewer may mark a story as seen.
 
 .. goal-end
 

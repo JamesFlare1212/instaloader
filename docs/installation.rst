@@ -14,8 +14,7 @@ include this transport. In a Python virtual environment run::
 On Linux, install the system libraries required by Playwright Firefox (see
 ``python -m playwright install-deps firefox``). The browser is a separate
 per-user installation. Install the optional ``browser_cookie3`` extra to use
-``--load-cookies``. The earlier experimental driver under ``research/`` is
-not used by the package and its Firefox profile is not automatically imported.
+``--load-cookies``.
 
 The CLI and Python API use the same Camoufox transport. To show its Firefox
 window during requests, set ``INSTALOADER_CAMOUFOX_HEADED=1`` before starting
