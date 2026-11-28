@@ -68,7 +68,6 @@ def _cookies(request):
     for cookie in getattr(request, '_cookies', None) or ():
         domain = cookie.domain.lstrip('.')
         if not domain:
-            # Legacy session files store name/value pairs without a domain.
             if host != 'www.instagram.com':
                 continue
             domain = host
@@ -325,7 +324,6 @@ class _AccountGuard:
             self.redirect_ready = True
 
     def next_redirect(self, deadline):
-        # Firefox commits an error document after refusing a native redirect. Do not race that navigation.
         while not self.redirect_ready or self.inflight:
             self.check()
             if time.monotonic() >= deadline:
@@ -581,7 +579,6 @@ class CamoufoxTransport:
                 result = browserpages.read_view(page, path, select, scroll, viewer, int(timeout * 1000),
                                                 fatal_codes, panel)
                 page.goto('about:blank', wait_until='commit', timeout=int(timeout * 1000))
-            # Keep the public session jar in sync with the browser that served this page.
             _sync_site_cookies(session, self._tabs.context.cookies())
             updated = session.prepare_request(requests.Request('GET', request.url))
             self._tabs.key = (session, list(_cookies(updated)), proxy, settings['verify'], user_agent)
@@ -730,13 +727,11 @@ class CamoufoxTransport:
             msg = HTTPMessage()
             for header in wire.headers_array():
                 msg[header['name']] = header['value']
-            # The returned Response owns its file independently of the browser tab.
             raw = SpooledTemporaryFile(max_size=1024 * 1024) if stream else BytesIO()  # pylint:disable=consider-using-with
             try:
                 while (chunk := reader.evaluate(_READ)) is not None:
                     raw.write(base64.b64decode(chunk))
                 raw.seek(0)
-                # Keep CDN cookies in Firefox, not in the domainless Instagram session-file format.
                 response.raw = _ResponseBody(raw)
                 cookie_source = SimpleNamespace(_original_response=SimpleNamespace(msg=msg))
                 extract_cookies_to_jar(response.cookies, request, cookie_source)

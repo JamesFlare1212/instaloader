@@ -90,7 +90,7 @@ class Fixture(BaseHTTPRequestHandler):
             }.get(mode, ('text/plain', b'complete'))
             self.send_response(200); self.send_header('Content-Type', mime)
             self.send_header('Content-Length', str(len(body))); self.end_headers()
-            time.sleep(1.1)  # Headers alone do not finish the validation.
+            time.sleep(1.1)
             self.wfile.write(body); return
         if path == '/accounts/edit/':
             if self.server.editor_redirect in ('refusal', 'wrapped-refusal', 'accepted'):
@@ -298,7 +298,7 @@ class BrowserPagesTest(unittest.TestCase):
             count = len(first.records)
             self.assertGreater(count, 0)
             self.assertEqual(len(read_post().records), count)
-            self.assertEqual(len(first.records), count)  # No stale response observers.
+            self.assertEqual(len(first.records), count)
             self.assertEqual(len(pages), 1)
             self.assertEqual(pages[0].url, 'about:blank')
 
@@ -316,13 +316,13 @@ class BrowserPagesTest(unittest.TestCase):
             self.assertEqual(self.server.transfers[-4:], [('GET', 'bytes=0-42', 'sessionid=fixture'),
                                                          ('HEAD', None, 'sessionid=fixture'), ('GET', None, ''),
                                                          ('HEAD', None, 'cdn_fixture=media')])
-            self.assertEqual(len(read_post().records), count)  # The download tab's route guard is page-local.
+            self.assertEqual(len(read_post().records), count)
             self.assertNotIn('cdn_fixture', self.loader.save_session())
             self.assertEqual(len(pages), 2)
             self.assertIs(pages[0].context, pages[1].context)
             self.assertTrue(worker.submit(pages[1].evaluate,
                                           "fetch('/asset.jpg').then(() => false, () => true)").result())
-            self.assertEqual(len(self.server.transfers), 4)  # Idle media tab is locked.
+            self.assertEqual(len(self.server.transfers), 4)
 
             worker.submit(pages[1].close).result()
             with self.ctx.get_raw(url) as image:
@@ -593,7 +593,7 @@ class BrowserPagesTest(unittest.TestCase):
         self.ctx.save_session_to_file(f)
         self.assertNotIn(b'not-for-export', f.getvalue())
         f.seek(0)
-        self.assertIsInstance(pickle.load(f), dict)  # Legacy readers still read the first record.
+        self.assertIsInstance(pickle.load(f), dict)
         f.seek(0)
         self.ctx.load_session_from_file('fixture', f)
         cookies = list(self.ctx._session.cookies)
