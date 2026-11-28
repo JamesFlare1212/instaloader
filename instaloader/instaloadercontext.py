@@ -258,7 +258,7 @@ class InstaloaderContext:
         os.replace(filename + '.temp', filename)
 
     def get_raw(self, url: str) -> requests.Response:
-        """Downloads a file anonymously.
+        """Downloads a file in the current browser session.
 
         This does not retry on its own; callers that need retrying are decorated with
         ``_retry_on_connection_error``.
@@ -272,14 +272,13 @@ class InstaloaderContext:
         .. versionchanged:: 4.16
            Removed the `_attempt` parameter.
         """
-        with self.get_anonymous_session() as anonymous_session:
-            resp = anonymous_session.get(url, stream=True)
+        resp = self._session.get(url, stream=True)
         self._raise_for_download_status(resp)
         resp.raw.decode_content = True
         return resp
 
     def get_and_write_raw(self, url: str, filename: str) -> None:
-        """Downloads and writes anonymously-requested raw data into a file.
+        """Downloads and writes raw data from the current browser session into a file.
 
         :raises QueryReturnedNotFoundException: When the server responds with a 404.
         :raises QueryReturnedForbiddenException: When the server responds with a 403.
@@ -287,7 +286,7 @@ class InstaloaderContext:
         self.write_raw(self.get_raw(url), filename)
 
     def head(self, url: str, allow_redirects: bool = False) -> requests.Response:
-        """HEAD a URL anonymously.
+        """HEAD a URL in the current browser session.
 
         :raises QueryReturnedNotFoundException: When the server responds with a 404.
         :raises QueryReturnedForbiddenException: When the server responds with a 403.
@@ -295,8 +294,7 @@ class InstaloaderContext:
 
         .. versionadded:: 4.7.6
         """
-        with self.get_anonymous_session() as anonymous_session:
-            resp = anonymous_session.head(url, allow_redirects=allow_redirects)
+        resp = self._session.head(url, allow_redirects=allow_redirects)
         self._raise_for_download_status(resp)
         return resp
 

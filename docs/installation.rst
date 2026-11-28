@@ -22,8 +22,8 @@ window during requests, set ``INSTALOADER_CAMOUFOX_HEADED=1`` before starting
 Instaloader (in PowerShell: ``$env:INSTALOADER_CAMOUFOX_HEADED = "1"``).
 This changes window visibility only. Both modes navigate the normal site UI.
 Unset the variable to run headless. During an archive run the loader reuses a
-content tab and a separate anonymous media tab rather than opening a window per
-item. Camoufox may display these as separate windows. The content tab returns
+content tab and a media tab in the same account's browser context rather than
+opening a window per item. Camoufox may display them as separate windows. The content tab returns
 to a blank page between visits so the previous page does not keep running.
 Changing session or connection settings can replace a tab; login and identity
 checks have their own temporary windows. Closing the loader closes its tabs.
@@ -32,8 +32,10 @@ Existing session files, media filenames and JSON/XZ containers keep their
 formats. New iterators freeze lists of observed page links, not server-side
 cursors. Do not resume an old API cursor as a browser snapshot.
 Use a context manager or call ``close()`` when finished with a loader. Cookies
-are scoped to each logical session; anonymous media requests never borrow the
-login session. Camoufox reads links, embedded page data, and responses to
+are scoped to each logical session. Media GET and HEAD use the current session;
+Firefox only sends cookies applicable to the destination. Instagram session
+cookies are not copied into CDN requests, and CDN cookies are not exported into
+Instagram session files. Explicitly anonymous sessions have their own context. Camoufox reads links, embedded page data, and responses to
 requests made by the page itself. Requests provides the cookie jar and media
 response interface, not an Instagram API client. Streamed downloads
 are spooled to a temporary file above 1 MiB before being handed to the caller.

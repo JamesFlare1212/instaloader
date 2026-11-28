@@ -73,7 +73,8 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply(b'', status=429); return
         elif path in ('/asset.jpg', '/asset.mp4'):
             self.server.transfers.append((self.command, self.headers.get('Range'), cookie))
-            self.reply(MEDIA, 'image/jpeg' if path.endswith('jpg') else 'video/mp4'); return
+            headers = [('Set-Cookie', 'cdn_fixture=media; Path=/')] if self.path.endswith('?cdn-cookie') else []
+            self.reply(MEDIA, 'image/jpeg' if path.endswith('jpg') else 'video/mp4', headers=headers); return
         elif path in ('/split/', '/prefixed/'):
             name = path.strip('/')
             records = [{'route': {'params': {'username': name}, 'rootView': {'props': {'id': '71'}}}}]
@@ -182,7 +183,7 @@ class BrowserPagesTest(unittest.TestCase):
         self.assertTrue(list((out/'Trip').glob('*cover*.jpg')))
         self.assertFalse(any('graphql' in p or '/api/' in p for p,_ in self.server.seen))
         self.assertTrue(all('sessionid=fixture' in c for p,c in self.server.seen if p.startswith('/stories/')))
-        self.assertTrue(any(p == '/asset.mp4' and not c for p, c in self.server.seen))
+        self.assertTrue(any(p == '/asset.mp4' and 'sessionid=fixture' in c for p, c in self.server.seen))
         self.assertEqual(self.loader.save_session()['sessionid'], 'fixture')
 
     def test_profile_from_javascript_labelled_data(self):
@@ -194,7 +195,7 @@ class BrowserPagesTest(unittest.TestCase):
                 self.assertEqual(paths.count(f'/{name}/'), 1)
                 self.assertEqual(paths.count(f'/{name}/profile-data'), 1)
 
-    def test_reuse_tabs_without_sharing_visits_or_media_credentials(self):
+    def test_session_tabs_and_domain_scoped_media_cookies(self):
         pages = []
         original = BrowserContext.new_page
         worker = self.ctx._transport._worker
@@ -220,27 +221,42 @@ class BrowserPagesTest(unittest.TestCase):
             with self.ctx.head(url) as info:
                 self.assertEqual(int(info.headers['Content-Length']), len(MEDIA))
             other = url.replace('127.0.0.1', 'localhost')
-            with patch('instaloader.camoufoxtransport._media_url', lambda u: u == other):
-                with self.ctx.get_raw(other) as image:
+            with patch('instaloader.camoufoxtransport._media_url', lambda u: u.split('?')[0] == other):
+                with self.ctx.get_raw(other + '?cdn-cookie') as image:
                     self.assertEqual(image.content, MEDIA)
-            self.assertEqual(self.server.transfers[-3:], [('GET', 'bytes=0-42', ''), ('HEAD', None, ''),
-                                                         ('GET', None, '')])
+                with self.ctx.head(other) as info:
+                    self.assertEqual(info.status_code, 200)
+            self.assertEqual(self.server.transfers[-4:], [('GET', 'bytes=0-42', 'sessionid=fixture'),
+                                                         ('HEAD', None, 'sessionid=fixture'), ('GET', None, ''),
+                                                         ('HEAD', None, 'cdn_fixture=media')])
+            self.assertEqual(len(read_post().records), count)  # The download tab's route guard is page-local.
+            self.assertNotIn('cdn_fixture', self.loader.save_session())
             self.assertEqual(len(pages), 2)
-            self.assertIsNot(pages[0].context, pages[1].context)
+            self.assertIs(pages[0].context, pages[1].context)
             self.assertTrue(worker.submit(pages[1].evaluate,
                                           "fetch('/asset.jpg').then(() => false, () => true)").result())
-            self.assertEqual(len(self.server.transfers), 3)  # Idle media tab is locked.
+            self.assertEqual(len(self.server.transfers), 4)  # Idle media tab is locked.
 
             worker.submit(pages[1].close).result()
             with self.ctx.get_raw(url) as image:
                 self.assertEqual(image.content, MEDIA)
             self.assertEqual(len(pages), 3)
+            self.assertIs(pages[0].context, pages[2].context)
             with self.ctx.anonymous_copy():
+                with self.ctx.get_raw(url) as image:
+                    self.assertEqual(image.content, MEDIA)
+                self.assertEqual(self.server.transfers[-1][-1], '')
                 read_post()
-            self.assertEqual(len(pages), 4)
-            self.assertTrue(pages[0].is_closed())
+            self.assertEqual(len(pages), 5)
+            self.assertTrue(pages[0].is_closed() and pages[2].is_closed())
+            self.assertIs(pages[3].context, pages[4].context)
+            self.assertIsNot(pages[3].context, pages[0].context)
+            with self.ctx.head(url) as info:
+                self.assertEqual(info.status_code, 200)
+            self.assertEqual(self.server.transfers[-1][-1], 'sessionid=fixture')
+            self.assertTrue(pages[3].is_closed() and pages[4].is_closed())
             self.assertEqual([c for p,c in self.server.seen if p == '/p/POST/'],
-                             ['sessionid=fixture', 'sessionid=fixture', ''])
+                             ['sessionid=fixture', 'sessionid=fixture', 'sessionid=fixture', ''])
 
     def test_login_and_access_gates(self):
         self.assertEqual(self.loader.test_login(), 'fixture')
