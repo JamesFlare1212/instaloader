@@ -28,7 +28,7 @@ _SESSION_SCOPE = b'\ninstaloader-cookie-scope-v1\n'
 
 
 def default_user_agent() -> str:
-    return ''  # Let Firefox supply its native user agent.
+    return ''
 
 
 class InstaloaderContext:
@@ -59,21 +59,17 @@ class InstaloaderContext:
         self.sleep = sleep
         self.quiet = quiet
         self.max_connection_attempts = max_connection_attempts
-        del iphone_support  # Accepted for compatibility, never enables a mobile API.
+        del iphone_support
         self.iphone_support = False
 
-        # error log, filled with error() and printed at the end of Instaloader.main()
         self.error_log: List[str] = []
 
         self._rate_controller = rate_controller(self) if rate_controller is not None else RateController(self)
 
-        # Can be set to True for testing, disables suppression of InstaloaderContext._error_catcher
         self.raise_all_errors = False
 
-        # HTTP status codes that should cause an AbortDownloadException
         self.fatal_status_codes = fatal_status_codes or []
 
-        # Cache profile from id (mapping from id to Profile)
         self.profile_id_cache: Dict[int, Any] = dict()
 
     @contextmanager
@@ -96,7 +92,6 @@ class InstaloaderContext:
 
     @user_id.setter
     def user_id(self, user_id: Optional[str]) -> None:
-        # The setter is only provided for backwards-compatibility with pre-4.16.
         if user_id != self.user_id:
             raise AttributeError("user_id cannot be set to a different value.")
 
@@ -159,7 +154,7 @@ class InstaloaderContext:
         session.headers.clear()
         if self.user_agent:
             session.headers['User-Agent'] = self.user_agent
-        session.request = partial(session.request, timeout=self.request_timeout)  # type: ignore
+        session.request = partial(session.request, timeout=self.request_timeout)
         return session
 
     def save_session(self):
@@ -181,7 +176,6 @@ class InstaloaderContext:
     def save_session_to_file(self, sessionfile):
         """Not meant to be used directly, use :meth:`Instaloader.save_session_to_file`."""
         records = browser_cookie_records(self._session, browserpages.SITE)
-        # Upstream readers consume the first pickle only.
         pickle.dump({c['name']: c['value'] for c in records}, sessionfile)
         sessionfile.write(_SESSION_SCOPE + json.dumps(records).encode('utf-8'))
 
@@ -350,8 +344,6 @@ class RateController:
 
     def sleep(self, secs: float):
         """Wait given number of seconds."""
-        # Not static, to allow for the behavior of this method to depend on context-inherent properties, such as
-        # whether we are logged in.
         time.sleep(secs)
 
     def _dump_query_timestamps(self, current_time: float, failed_query_type: str):
@@ -373,16 +365,12 @@ class RateController:
         This is called by :meth:`RateController.query_waittime` and allows to simply customize wait times before queries
         at query_type granularity. Consider overriding :meth:`RateController.query_waittime` directly if you need more
         control."""
-        # Not static, to allow for the count_per_sliding_window to depend on context-inherent properties, such as
-        # whether we are logged in.
         return 75 if query_type == 'other' else 200
 
     def _reqs_in_sliding_window(self, query_type: Optional[str], current_time: float, window: float) -> List[float]:
         if query_type is not None:
-            # timestamps of type query_type
             relevant_timestamps = self._query_timestamps[query_type]
         else:
-            # all GraphQL queries, i.e. not 'iphone' or 'other'
             graphql_query_timestamps = filter(lambda tp: tp[0] not in ['iphone', 'other'],
                                               self._query_timestamps.items())
             relevant_timestamps = [t for times in (tp[1] for tp in graphql_query_timestamps) for t in times]

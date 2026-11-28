@@ -5,8 +5,7 @@ __version__ = '4.16'
 
 
 try:
-    # pylint:disable=wrong-import-position
-    import win_unicode_console  # type: ignore
+    import win_unicode_console  # type: ignore[import-not-found]
 except ImportError:
     pass
 else:

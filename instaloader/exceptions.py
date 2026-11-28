@@ -2,7 +2,6 @@ class InstaloaderException(Exception):
     """Base exception for this script.
 
     :note: This exception should not be raised directly."""
-    pass
 
 
 class QueryReturnedBadRequestException(InstaloaderException):
@@ -22,7 +21,6 @@ class ProfileHasNoPicsException(InstaloaderException):
     .. deprecated:: 4.2.2
        Not raised anymore.
     """
-    pass
 
 
 class PrivateProfileNotFollowedException(InstaloaderException):
@@ -59,7 +57,6 @@ class ConnectionException(InstaloaderException):
 
 class PostChangedException(InstaloaderException):
     """.. versionadded:: 4.2.2"""
-    pass
 
 
 class QueryReturnedNotFoundException(ConnectionException):
@@ -81,4 +78,3 @@ class AbortDownloadException(Exception):
 
     .. versionadded:: 4.7
     """
-    pass
