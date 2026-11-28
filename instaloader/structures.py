@@ -146,11 +146,17 @@ def _observed_field(node, keys):
         raise BadResponseException(f'Browser page did not expose {".".join(keys)}.') from err
 
 
-def _optional_normalize(string: Optional[str]) -> Optional[str]:
-    if string is not None:
-        return normalize("NFC", string)
+def _caption(node: Dict[str, Any]) -> Optional[str]:
+    if "edge_media_to_caption" in node and node["edge_media_to_caption"]["edges"]:
+        text = node["edge_media_to_caption"]["edges"][0]["node"]["text"]
     else:
-        return None
+        text = node["caption"] if "caption" in node else None
+    return normalize("NFC", text) if text is not None else None
+
+
+def _printable_caption(caption: str) -> str:
+    text = ' '.join([s.replace('/', '\u2215') for s in caption.splitlines() if s]).strip()
+    return text[:30] + "\u2026" if len(text) > 31 else text
 
 
 class Post:
@@ -503,11 +509,7 @@ class Post:
     @property
     def caption(self) -> Optional[str]:
         """Caption."""
-        if "edge_media_to_caption" in self._node and self._node["edge_media_to_caption"]["edges"]:
-            return _optional_normalize(self._node["edge_media_to_caption"]["edges"][0]["node"]["text"])
-        elif "caption" in self._node:
-            return _optional_normalize(self._node["caption"])
-        return None
+        return _caption(self._node)
 
     @property
     def caption_hashtags(self) -> List[str]:
@@ -528,10 +530,7 @@ class Post:
         """Printable caption, useful as a format specifier for --filename-pattern.
 
         .. versionadded:: 4.2.6"""
-        def _elliptify(caption):
-            pcaption = ' '.join([s.replace('/', '\u2215') for s in caption.splitlines() if s]).strip()
-            return (pcaption[:30] + "\u2026") if len(pcaption) > 31 else pcaption
-        return _elliptify(self.caption) if self.caption else ''
+        return _printable_caption(self.caption) if self.caption else ''
 
     @property
     def accessibility_caption(self) -> Optional[str]:
@@ -1142,11 +1141,7 @@ class StoryItem:
 
         .. versionadded:: 4.10
         """
-        if "edge_media_to_caption" in self._node and self._node["edge_media_to_caption"]["edges"]:
-            return _optional_normalize(self._node["edge_media_to_caption"]["edges"][0]["node"]["text"])
-        elif "caption" in self._node:
-            return _optional_normalize(self._node["caption"])
-        return None
+        return _caption(self._node)
 
     @property
     def caption_hashtags(self) -> List[str]:
@@ -1177,10 +1172,7 @@ class StoryItem:
 
         .. versionadded:: 4.10
         """
-        def _elliptify(caption):
-            pcaption = ' '.join([s.replace('/', '\u2215') for s in caption.splitlines() if s]).strip()
-            return (pcaption[:30] + "\u2026") if len(pcaption) > 31 else pcaption
-        return _elliptify(self.caption) if self.caption else ''
+        return _printable_caption(self.caption) if self.caption else ''
 
     @property
     def is_video(self) -> bool:
