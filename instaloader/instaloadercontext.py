@@ -369,66 +369,41 @@ class RateController:
 
     def _reqs_in_sliding_window(self, query_type: Optional[str], current_time: float, window: float) -> List[float]:
         if query_type is not None:
-            relevant_timestamps = self._query_timestamps[query_type]
-        else:
-            graphql_query_timestamps = filter(lambda tp: tp[0] not in ['iphone', 'other'],
-                                              self._query_timestamps.items())
-            relevant_timestamps = [t for times in (tp[1] for tp in graphql_query_timestamps) for t in times]
-        return list(filter(lambda t: t > current_time - window, relevant_timestamps))
+            return [t for t in self._query_timestamps[query_type] if t > current_time - window]
+        return [t for kind, times in self._query_timestamps.items() if kind not in ('iphone', 'other')
+                for t in times if t > current_time - window]
 
     def query_waittime(self, query_type: str, current_time: float, untracked_queries: bool = False) -> float:
         """Calculate time needed to wait before query can be executed."""
-        per_type_sliding_window = 660
-        iphone_sliding_window = 1800
-        if query_type not in self._query_timestamps:
-            self._query_timestamps[query_type] = []
-        self._query_timestamps[query_type] = list(filter(lambda t: t > current_time - 60 * 60,
-                                                         self._query_timestamps[query_type]))
+        history = self._query_timestamps.get(query_type, [])
+        self._query_timestamps[query_type] = [t for t in history if t > current_time - 3600]
 
-        def per_type_next_request_time():
-            reqs_in_sliding_window = self._reqs_in_sliding_window(query_type, current_time, per_type_sliding_window)
-            if len(reqs_in_sliding_window) < self.count_per_sliding_window(query_type):
-                return 0.0
-            else:
-                return min(reqs_in_sliding_window) + per_type_sliding_window + 6
+        per_type_window = 660
+        recent = self._reqs_in_sliding_window(query_type, current_time, per_type_window)
+        next_request = 0.0
+        if len(recent) >= self.count_per_sliding_window(query_type):
+            next_request = min(recent) + per_type_window + 6
 
-        def gql_accumulated_next_request_time():
-            if query_type in ['iphone', 'other']:
-                return 0.0
-            gql_accumulated_sliding_window = 600
-            gql_accumulated_max_count = 275
-            reqs_in_sliding_window = self._reqs_in_sliding_window(None, current_time, gql_accumulated_sliding_window)
-            if len(reqs_in_sliding_window) < gql_accumulated_max_count:
-                return 0.0
-            else:
-                return min(reqs_in_sliding_window) + gql_accumulated_sliding_window
+        if query_type not in ('iphone', 'other'):
+            graphql_window = 600
+            graphql = self._reqs_in_sliding_window(None, current_time, graphql_window)
+            if len(graphql) >= 275:
+                next_request = max(next_request, min(graphql) + graphql_window)
 
-        def untracked_next_request_time():
-            if untracked_queries:
-                if query_type == "iphone":
-                    reqs_in_sliding_window = self._reqs_in_sliding_window(query_type, current_time,
-                                                                          iphone_sliding_window)
-                    self._iphone_earliest_next_request_time = min(reqs_in_sliding_window) + iphone_sliding_window + 18
-                else:
-                    reqs_in_sliding_window = self._reqs_in_sliding_window(query_type, current_time,
-                                                                          per_type_sliding_window)
-                    self._earliest_next_request_time = min(reqs_in_sliding_window) + per_type_sliding_window + 6
-            return max(self._iphone_earliest_next_request_time, self._earliest_next_request_time)
+        if query_type == 'iphone':
+            iphone_window = 1800
+            iphone = self._reqs_in_sliding_window(query_type, current_time, iphone_window)
+            if untracked_queries or len(iphone) >= 199:
+                deadline = min(iphone) + iphone_window + 18
+                if untracked_queries:
+                    self._iphone_earliest_next_request_time = deadline
+                next_request = max(next_request, deadline)
+        elif untracked_queries:
+            recent = self._reqs_in_sliding_window(query_type, current_time, per_type_window)
+            self._earliest_next_request_time = min(recent) + per_type_window + 6
 
-        def iphone_next_request():
-            if query_type == "iphone":
-                reqs_in_sliding_window = self._reqs_in_sliding_window(query_type, current_time, iphone_sliding_window)
-                if len(reqs_in_sliding_window) >= 199:
-                    return min(reqs_in_sliding_window) + iphone_sliding_window + 18
-            return 0.0
-
-        return max(0.0,
-                   max(
-                       per_type_next_request_time(),
-                       gql_accumulated_next_request_time(),
-                       untracked_next_request_time(),
-                       iphone_next_request(),
-                   ) - current_time)
+        deadline = max(next_request, self._earliest_next_request_time, self._iphone_earliest_next_request_time)
+        return max(0.0, deadline - current_time)
 
     def wait_before_query(self, query_type: str) -> None:
         """This method is called before a query to Instagram.
@@ -444,10 +419,7 @@ class RateController:
                               .format(formatted_waittime, datetime.now() + timedelta(seconds=waittime)))
         if waittime > 0:
             self.sleep(waittime)
-        if query_type not in self._query_timestamps:
-            self._query_timestamps[query_type] = [time.monotonic()]
-        else:
-            self._query_timestamps[query_type].append(time.monotonic())
+        self._query_timestamps.setdefault(query_type, []).append(time.monotonic())
 
     def handle_429(self, query_type: str) -> None:
         """This method is called to handle a 429 Too Many Requests response.
