@@ -509,7 +509,8 @@ class _SessionAdapter(BaseAdapter):
 class CamoufoxTransport:
     """One lazy, thread-confined browser per loader. Sessions share no browser storage."""
 
-    def __init__(self):
+    def __init__(self, *, headless: bool):
+        self.headless = headless
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='instaloader-firefox')
         self._stack = ExitStack()
         self._browser = None
@@ -543,7 +544,7 @@ class CamoufoxTransport:
             env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('CAMOU_CONFIG', 'CAMOU_PREFS'))}
             prefs = {'network.http.redirection-limit': 0} if credentials else {}
             return self._pw.firefox.launch(executable_path=binary, env=env, firefox_user_prefs=prefs,
-                                           headless=env.get('INSTALOADER_CAMOUFOX_HEADED') != '1')
+                                           headless=self.headless)
         except Exception as err:
             raise requests.ConnectionError('Cannot launch Camoufox. Install its system dependencies and run '
                                            '`python -m camoufox fetch`.') from err

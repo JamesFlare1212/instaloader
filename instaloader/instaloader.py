@@ -170,6 +170,7 @@ class Instaloader:
     """Instaloader Class.
 
     :param quiet: :option:`--quiet`
+    :param headless: Run without a visible browser window. None uses the environment setting.
     :param user_agent: :option:`--user-agent`
     :param dirname_pattern: :option:`--dirname-pattern`, default is ``{target}``
     :param filename_pattern: :option:`--filename-pattern`, default is ``{date_utc}_UTC``
@@ -226,11 +227,12 @@ class Instaloader:
                  fatal_status_codes: Optional[List[int]] = None,
                  iphone_support: bool = True,
                  title_pattern: Optional[str] = None,
-                 sanitize_paths: bool = False):
+                 sanitize_paths: bool = False,
+                 *, headless: Optional[bool] = None):
 
         self.context = InstaloaderContext(sleep, quiet, user_agent, max_connection_attempts,
                                           request_timeout, rate_controller, fatal_status_codes,
-                                          iphone_support)
+                                          iphone_support, headless=headless)
 
         self.dirname_pattern = dirname_pattern or "{target}"
         self.filename_pattern = filename_pattern or "{date_utc}_UTC"
@@ -287,6 +289,7 @@ class Instaloader:
         new_loader = Instaloader(
             sleep=self.context.sleep,
             quiet=self.context.quiet,
+            headless=self.context.headless,
             user_agent=self.context.user_agent,
             dirname_pattern=self.dirname_pattern,
             filename_pattern=self.filename_pattern,

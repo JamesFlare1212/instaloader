@@ -86,6 +86,20 @@ class DownloadPaths(unittest.TestCase):
 
 
 class CliContracts(unittest.TestCase):
+    def test_headless_flag_overrides_headed_environment(self):
+        for argv, headed, expected in [([], '', True), ([], '1', False), (['--headless'], '1', True)]:
+            def check(loader, *_args, **_kwargs):
+                self.assertIs(loader.context._transport.headless, expected)
+                with loader.anonymous_copy() as copy:
+                    self.assertIs(copy.context._transport.headless, expected)
+                return cli.ExitCode.SUCCESS
+
+            with self.subTest(argv=argv, headed=headed), patch.dict(os.environ, {'INSTALOADER_CAMOUFOX_HEADED': headed}), \
+                 patch.object(cli.sys, 'argv', ['instaloader', *argv, 'fixture']), patch.object(cli, '_main', check), \
+                 self.assertRaises(SystemExit) as result:
+                cli.main()
+            self.assertEqual(result.exception.code, cli.ExitCode.SUCCESS)
+
     def test_target_dispatch_and_profile_batch(self):
         loader = Mock(download_geotags=False)
         loader.context.is_logged_in = loader.context.iphone_support = False

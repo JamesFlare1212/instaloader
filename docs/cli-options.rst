@@ -296,6 +296,11 @@ How to Download
 
    .. versionadded:: 4.5
 
+.. option:: --headless
+
+   Run Camoufox without a visible window for browsing, login and downloads.
+   Overrides ``INSTALOADER_CAMOUFOX_HEADED=1`` for this run.
+
 .. option:: --user-agent USER_AGENT
 
    Override the user agent. By default Camoufox uses its native Firefox user agent.

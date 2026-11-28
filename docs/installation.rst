@@ -18,7 +18,8 @@ install the optional ``browser_cookie3`` extra.
 **Browser session.** The CLI and Python API use the same Firefox transport. Set
 ``INSTALOADER_CAMOUFOX_HEADED=1`` (PowerShell:
 ``$env:INSTALOADER_CAMOUFOX_HEADED = "1"``) to show its windows; unset it to
-run headless. Visibility does not affect access. Use a context manager or call
+run headless. Pass :option:`--headless` to force headless mode for one run
+without changing the environment. Visibility does not affect access. Use a context manager or call
 ``close()`` when finished. The content and media tabs share one browser context
 per active session; anonymous sessions are separate. The content tab returns to
 a blank page after a visit. Changing session or connection settings can replace

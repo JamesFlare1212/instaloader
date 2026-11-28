@@ -418,6 +418,8 @@ def main():
                               'there is not yet a valid session file.')
 
     g_how = parser.add_argument_group('How to Download')
+    g_how.add_argument('--headless', action='store_true', default=None,
+                       help='Run Camoufox without a visible window, even if INSTALOADER_CAMOUFOX_HEADED=1.')
     g_how.add_argument('--dirname-pattern',
                        help='Name of directory where to store posts. {profile} is replaced by the profile name, '
                             '{target} is replaced by the target you specified, i.e. either :feed, #hashtag or the '
@@ -506,6 +508,7 @@ def main():
         download_stories = args.stories or args.stories_only
 
         loader = Instaloader(sleep=not args.no_sleep, quiet=args.quiet, user_agent=args.user_agent,
+                             headless=args.headless,
                              dirname_pattern=args.dirname_pattern, filename_pattern=args.filename_pattern,
                              download_pictures=not args.no_pictures,
                              download_videos=not args.no_videos, download_video_thumbnails=not args.no_video_thumbnails,
