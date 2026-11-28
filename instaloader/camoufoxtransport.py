@@ -149,23 +149,26 @@ def _check_account_response(response, page):
 
 
 @contextmanager
-def _checked_form(field):
+def _checked_form(field, *, submit_timeout=None):
     handle = field.evaluate_handle('''el => Array.from(el.getRootNode().querySelectorAll('button,input'))
         .find(c => el.form && c.form === el.form && ['submit', 'image'].includes(c.type)) ?? null''')
     try:
-        action = field.evaluate('''(el, [site, button]) => {
+        button = handle.as_element()
+        if submit_timeout is not None and button is not None:
+            button.wait_for_element_state('enabled', timeout=submit_timeout)
+        action = field.evaluate('''(el, [site, button, submitting]) => {
             const form = el.form;
             if (location.origin !== new URL(site).origin || !form ||
-                (button && (button.form !== form || button.matches(':disabled')))) return null;
+                (button && (button.form !== form || (submitting && button.matches(':disabled'))))) return null;
             const url = new URL(button?.hasAttribute('formaction') ? button.formAction : form.action, location.href);
             const method = button?.hasAttribute('formmethod') ? button.formMethod : form.method;
             const target = button?.hasAttribute('formtarget') ? button.formTarget : form.target;
             return url.origin === location.origin && !url.username && !url.password && method.toLowerCase() === 'post'
                 && (!target || target.toLowerCase() === '_self') ? url.href : null;
-        }''', [browserpages.SITE, handle])
+        }''', [browserpages.SITE, handle, submit_timeout is not None])
         if not action:
             raise LoginException('Cannot confirm the destination of a same-origin POST login form.')
-        yield action.partition('#')[0], handle.as_element()
+        yield action.partition('#')[0], button
     finally:
         handle.dispose()
 
@@ -220,7 +223,8 @@ class _AccountGuard:
     def __init__(self, page, *, credential_entry=False):
         self.page = page
         self.blocked = False
-        self.redirect = None
+        self.redirect = self.redirect_source = None
+        self.redirect_ready = False
         self.credential_entry = credential_entry
         self.inflight = set()
         self.activity = time.monotonic()
@@ -234,6 +238,7 @@ class _AccountGuard:
         page.on('response', self.observe)
         page.on('framenavigated', self.navigated)
         if credential_entry:
+            page.on('domcontentloaded', self.document_ready)
             page.context.route('**/*', self.route)
 
     def route(self, route):
@@ -308,17 +313,33 @@ class _AccountGuard:
                 self.blocked = True
             elif req.is_navigation_request() and req.frame == self.page.main_frame:
                 self.safe_redirects.add(req)
-                self.redirect = target
+                self.redirect, self.redirect_source = target, req.url
+                self.redirect_ready = False
                 if req == self.submission:
                     self.submit_result = 'document'
         elif req == self.submission and response.ok and req.is_navigation_request():
             self.submit_result = 'document'
+
+    def document_ready(self):
+        if self.redirect and self.page.url.partition('#')[0] == self.redirect_source:
+            self.redirect_ready = True
+
+    def next_redirect(self, deadline):
+        # Firefox commits an error document after refusing a native redirect. Do not race that navigation.
+        while not self.redirect_ready or self.inflight:
+            self.check()
+            if time.monotonic() >= deadline:
+                raise LoginException('Account redirect did not settle; stopping.')
+            self.page.wait_for_timeout(50)
+        self.check()
+        return self.redirect
 
     def check(self):
         if self.blocked:
             raise LoginException('Account request restricted or unsafe redirect; stopping.')
 
     def goto(self, url, millis):
+        deadline = time.monotonic() + millis / 1000
         for _ in range(5):
             self.check()
             _check_account_url(url)
@@ -336,7 +357,8 @@ class _AccountGuard:
                     if not response.ok:
                         raise LoginException('Unsuccessful account page response.')
                     return
-            url = self.redirect
+            url = self.next_redirect(deadline)
+            millis = max(1, int((deadline - time.monotonic()) * 1000))
         raise LoginException('Too many redirects in account navigation.')
 
     def wait_result(self, probe, millis):
@@ -347,7 +369,8 @@ class _AccountGuard:
             self.page.wait_for_timeout(50)
             self.check()
             if self.redirect:
-                self.goto(self.redirect, max(1, int((deadline - time.monotonic()) * 1000)))
+                target = self.next_redirect(deadline)
+                self.goto(target, max(1, int((deadline - time.monotonic()) * 1000)))
                 continue
             _check_account_url(self.page.url)
             if self.inflight:
@@ -395,7 +418,8 @@ class _AccountGuard:
         self.submission = self.submit_result = None
         self.activity = time.monotonic()
         try:
-            with _checked_form(field) as (self.submit_url, button):
+            with _checked_form(field, submit_timeout=millis) as (self.submit_url, button):
+                self.check()
                 if button is None:
                     field.press('Enter', no_wait_after=True)
                 else:

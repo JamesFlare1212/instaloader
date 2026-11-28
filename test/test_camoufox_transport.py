@@ -207,6 +207,12 @@ class Fixture(BaseHTTPRequestHandler):
             records = [dict(post, carousel_media_count=3)]
         else:
             self.reply(b'', status=404); return
+        if path.startswith('/accounts/login/') and self.server.async_submit in ('enable-after-input', 'change-action'):
+            html = html.replace('<button>', '<button disabled>')
+            change = "button.formAction = 'http://localhost:' + location.port + '/offsite';" if self.server.async_submit == 'change-action' else ''
+            html += f'''<script>const form = document.forms[0], button = form.querySelector('button');
+                form.oninput = () => {{ if ([...form.querySelectorAll('input')].every(i => i.value))
+                    setTimeout(() => {{ {change} button.disabled = false; }}, 100); }};</script>'''
         self.reply(('<main>' + html + '</main><script type="application/json">' + json.dumps(records) + '</script>').encode())
 
     do_HEAD = do_GET
@@ -531,6 +537,20 @@ class BrowserPagesTest(unittest.TestCase):
         self.assertEqual([post.shortcode for post in tag.get_posts_resumable()], ['POST'])
         self.assertEqual([post.shortcode for post in self.loader.get_location_posts('7')], ['POST'])
         self.assertEqual([post.shortcode for post in self.loader.get_feed_posts()], ['POST'])
+
+    def test_submitters_enabled_after_password_and_code_input(self):
+        self.server.async_submit = 'enable-after-input'
+        with self.assertRaises(TwoFactorAuthRequiredException):
+            self.loader.login('fixture', 'fixture-only')
+        self.loader.two_factor_login('123456')
+        self.assertEqual(self.server.posts, ['/form-login', '/form-code'])
+        self.assertEqual(self.ctx.username, 'fixture')
+
+    def test_recheck_effective_destination_after_enable(self):
+        self.server.async_submit = 'change-action'
+        with self.assertRaisesRegex(LoginException, 'destination'):
+            self.loader.login('fixture', 'fixture-only')
+        self.assertEqual(self.server.posts, [])
 
     def test_browser_login_forms(self):
         with self.assertRaises(TwoFactorAuthRequiredException):

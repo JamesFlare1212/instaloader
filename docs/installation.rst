@@ -31,7 +31,9 @@ Same-origin form redirects that require a fresh GET are followed without the
 password or code; redirects requiring POST replay are refused. To advance, the
 browser must complete a POST to the effective destination of the submit button
 it activates (or the form action if there is no button) and settle on the next
-step. An inactive button's alternative destination cannot confirm that POST.
+step. Buttons may start disabled: the destination is checked before filling,
+then checked again after the selected button becomes enabled and before clicking.
+An inactive button's alternative destination cannot confirm that POST.
 For an XHR/fetch submission, the response must explicitly confirm authentication
 or request two-factor verification; a generic HTTP 200 is insufficient.
 A pre-existing session cookie, an optimistic UI change
