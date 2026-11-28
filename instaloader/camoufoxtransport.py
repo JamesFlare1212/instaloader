@@ -1,6 +1,7 @@
 """Requests transport backed by the Camoufox Firefox network stack."""
 
 import base64
+import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -147,19 +148,49 @@ def _check_account_response(response, page):
         raise LoginException('Account page unavailable or verification required; stopping.')
 
 
-def _check_login_form(field):
-    actions = field.evaluate('''(el, site) => {
-        if (location.origin !== new URL(site).origin || !el.form) return [];
-        const form = el.form;
-        const controls = Array.from(form.elements);
-        const actions = [form.action, ...controls.filter(c => c.hasAttribute('formaction')).map(c => c.formAction)];
-        const methods = [form.method, ...controls.filter(c => c.hasAttribute('formmethod')).map(c => c.formMethod)];
-        return actions.every(action => new URL(action, location.href).origin === location.origin) &&
-               methods.every(method => method.toLowerCase() === 'post') ? actions : [];
-    }''', browserpages.SITE)
-    if not actions:
-        raise LoginException('Cannot confirm the destination of a same-origin POST login form.')
-    return {url.partition('#')[0] for url in actions}
+@contextmanager
+def _checked_form(field):
+    handle = field.evaluate_handle('''el => Array.from(el.getRootNode().querySelectorAll('button,input'))
+        .find(c => el.form && c.form === el.form && ['submit', 'image'].includes(c.type)) ?? null''')
+    try:
+        action = field.evaluate('''(el, [site, button]) => {
+            const form = el.form;
+            if (location.origin !== new URL(site).origin || !form ||
+                (button && (button.form !== form || button.matches(':disabled')))) return null;
+            const url = new URL(button?.hasAttribute('formaction') ? button.formAction : form.action, location.href);
+            const method = button?.hasAttribute('formmethod') ? button.formMethod : form.method;
+            const target = button?.hasAttribute('formtarget') ? button.formTarget : form.target;
+            return url.origin === location.origin && !url.username && !url.password && method.toLowerCase() === 'post'
+                && (!target || target.toLowerCase() === '_self') ? url.href : null;
+        }''', [browserpages.SITE, handle])
+        if not action:
+            raise LoginException('Cannot confirm the destination of a same-origin POST login form.')
+        yield action.partition('#')[0], handle.as_element()
+    finally:
+        handle.dispose()
+
+
+def _account_reply(response):
+    mime = response.headers.get('content-type', '').partition(';')[0].strip().lower()
+    declared = mime == 'application/json' or mime.endswith('+json')
+    if not declared and response.request.resource_type not in ('xhr', 'fetch'):
+        return None
+    raw = response.body().lstrip().removeprefix(b'for (;;);').lstrip()
+    if declared or raw.startswith((b'{', b'[')):
+        return json.loads(raw)
+    return None
+
+
+def _rejected_reply(data, *, submitted):
+    restrictions = ('feedback_required', 'checkpoint_required', 'challenge_required', 'login_required')
+    for node in browserpages.objects(data):
+        if any(node.get(k) in restrictions for k in ('message', 'error_type', 'code')):
+            return True
+        if node.get('checkpoint_url') or node.get('challenge_url'):
+            return True
+    if isinstance(data, dict) and not (submitted and data.get('two_factor_required') is True):
+        return data.get('status') == 'fail' or data.get('authenticated') is False
+    return False
 
 
 def _media_url(url):
@@ -193,9 +224,9 @@ class _AccountGuard:
         self.credential_entry = credential_entry
         self.inflight = set()
         self.activity = time.monotonic()
-        self.submit_urls = set()
+        self.submit_url = None
         self.submission = None
-        self.submit_ok = False
+        self.submit_result = None
         self.safe_redirects = set()
         page.on('request', self.started)
         page.on('requestfinished', self.finished)
@@ -219,33 +250,41 @@ class _AccountGuard:
             return
         self.activity = time.monotonic()
         self.inflight.add(req)
-        if req.method == 'POST' and req.url in self.submit_urls and req.frame == self.page.main_frame:
+        if req.method == 'POST' and req.url == self.submit_url and req.frame == self.page.main_frame:
             if self.submission is not None:
                 self.blocked = True
             self.submission = req
 
     def finished(self, req):
-        if req == self.submission and self.submit_ok and req not in self.safe_redirects:
-            try:
-                response = req.response()
-                if response and 'json' in response.headers.get('content-type', '').lower():
-                    body = response.json()
-                    if not isinstance(body, dict) or body.get('message') in (
-                            'feedback_required', 'challenge_required', 'checkpoint_required'):
+        if req not in self.inflight:
+            return
+        try:
+            response = req.response()
+            if response and response.ok:
+                data = _account_reply(response)
+                self.blocked |= _rejected_reply(data, submitted=req == self.submission)
+                if req == self.submission and req.resource_type in ('xhr', 'fetch'):
+                    if isinstance(data, dict) and data.get('two_factor_required') is True:
+                        self.submit_result = 'two-factor'
+                    elif isinstance(data, dict) and data.get('authenticated') is True:
+                        self.submit_result = 'verify-user'
+                    else:
                         self.blocked = True
-                    elif body.get('two_factor_required') is not True:
-                        self.blocked |= body.get('status') == 'fail' or body.get('authenticated') is False
-            except (ValueError, BrowserError):
-                self.blocked = True
-        if req in self.inflight:
-            self.inflight.remove(req)
-            self.activity = time.monotonic()
+        except (ValueError, RecursionError, BrowserError):
+            self.blocked = True
+        finally:
+            self._retire(req)
+
+    def _retire(self, req):
+        self.inflight.discard(req)
+        self.activity = time.monotonic()
         self.safe_redirects.discard(req)
 
     def failed(self, req):
-        if req in self.inflight and req not in self.safe_redirects:
-            self.blocked = True
-        self.finished(req)
+        if req in self.inflight:
+            if req not in self.safe_redirects:
+                self.blocked = True
+            self._retire(req)
 
     def navigated(self, frame):
         if frame == self.page.main_frame and urlsplit(frame.url).scheme in ('http', 'https'):
@@ -271,9 +310,9 @@ class _AccountGuard:
                 self.safe_redirects.add(req)
                 self.redirect = target
                 if req == self.submission:
-                    self.submit_ok = True
-        elif req == self.submission and response.ok:
-            self.submit_ok = True
+                    self.submit_result = 'document'
+        elif req == self.submission and response.ok and req.is_navigation_request():
+            self.submit_result = 'document'
 
     def check(self):
         if self.blocked:
@@ -302,6 +341,8 @@ class _AccountGuard:
 
     def wait_result(self, probe, millis):
         deadline = time.monotonic() + millis / 1000
+        candidate = None
+        since = time.monotonic()
         while time.monotonic() < deadline:
             self.page.wait_for_timeout(50)
             self.check()
@@ -309,14 +350,20 @@ class _AccountGuard:
                 self.goto(self.redirect, max(1, int((deadline - time.monotonic()) * 1000)))
                 continue
             _check_account_url(self.page.url)
-            if self.inflight or time.monotonic() - self.activity < 0.5:
+            if self.inflight:
+                candidate = None
                 continue
             generation = self.activity
             if self.page.evaluate('document.readyState') != 'complete':
+                candidate = None
                 continue
             result = probe()
             self.check()
-            if result and not self.inflight and self.activity == generation:
+            if not result or self.inflight or self.activity != generation:
+                candidate = None
+            elif candidate != (generation, result):
+                candidate, since = (generation, result), time.monotonic()
+            elif time.monotonic() - since >= 0.5:
                 return result
         raise LoginException('Account operation did not reach a confirmed result before timeout; stopping.')
 
@@ -340,30 +387,34 @@ class _AccountGuard:
 
     def submit(self, field, value, *, first_step, pending, millis):
         self.wait_result(lambda: True, millis)
-        _check_login_form(field)
         previous_ids = self.session_ids()
         if first_step and self.page.locator(pending).first.is_visible():
             raise LoginException('Unexpected verification field before password submission.')
-        field.fill(value)
-        self.submit_urls = _check_login_form(field)
-        self.submission, self.submit_ok = None, False
+        with _checked_form(field):
+            field.fill(value)
+        self.submission = self.submit_result = None
         self.activity = time.monotonic()
         try:
-            field.press('Enter', no_wait_after=True)
+            with _checked_form(field) as (self.submit_url, button):
+                if button is None:
+                    field.press('Enter', no_wait_after=True)
+                else:
+                    button.click(no_wait_after=True)
 
             def outcome():
-                if not self.submit_ok:
+                if self.submit_result is None:
                     return None
                 if self.page.locator(pending).first.is_visible():
-                    return 'two-factor' if first_step else None
-                if self.session_ids() - previous_ids:
+                    if first_step and self.submit_result in ('document', 'two-factor'):
+                        return 'two-factor'
+                elif self.submit_result in ('document', 'verify-user') and self.session_ids() - previous_ids:
                     return 'verify-user'
                 return None
 
             return self.wait_result(outcome, millis)
         finally:
-            self.submit_urls.clear()
-            self.submission, self.submit_ok = None, False
+            self.submit_url = None
+            self.submission = self.submit_result = None
 
 
 class _ResponseBody:
@@ -540,10 +591,9 @@ class CamoufoxTransport:
                         raise LoginException('Browser did not display the login form.')
                     account = page.locator('input[autocomplete=username], input[name=username]').first
                     field = page.locator('input[type=password]')
-                    _check_login_form(account)
-                    _check_login_form(field)
-                    guard.check()
-                    account.fill(username)
+                    with _checked_form(account), _checked_form(field):
+                        guard.check()
+                        account.fill(username)
                 else:
                     guard = self._login_guard
                     if guard is None:

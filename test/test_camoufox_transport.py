@@ -49,12 +49,15 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply(b'{"status":"fail","message":"feedback_required"}', 'application/json'); return
         if self.server.async_submit == 'success' and self.path in ('/form-login', '/form-code'):
             headers = [('Set-Cookie', 'sessionid=fixture; Path=/; HttpOnly')] if self.path == '/form-code' else []
-            self.reply(b'OK', headers=headers); return
+            data = b'{"two_factor_required":true}' if self.path == '/form-login' else b'{"authenticated":true}'
+            self.reply(data, 'application/json', headers=headers); return
         if self.path in self.server.post_redirects:
             self.reply(b'', status=self.server.post_redirects[self.path],
                        headers=[('Location', f'http://localhost:{self.server.server_port}/offsite')]); return
         if self.path in self.server.restricted_paths:
             self.reply(b'Restricted', status=429); return
+        if self.path == '/form-login' and self.server.async_submit == 'unconfirmed':
+            self.reply(b'{"status":"ok"}', 'application/json'); return
         if self.path == '/form-login':
             self.reply(b'', status=303, headers=[('Location', '/accounts/login/two_factor/')])
         elif self.path == '/form-code':
@@ -79,11 +82,24 @@ class Fixture(BaseHTTPRequestHandler):
         if path in self.server.restricted_paths:
             self.reply(b'Restricted', status=429); return
         if path == '/editor-validation':
-            body = b'complete'
-            self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers()
+            mode = self.server.editor_redirect
+            mime, body = {
+                'refusal': ('application/json', b'{"status":"fail","message":"challenge_required"}'),
+                'wrapped-refusal': ('text/javascript', b'for (;;);{"errors":[{"message":"feedback_required"}]}'),
+                'accepted': ('application/json', b'{"status":"ok"}'),
+            }.get(mode, ('text/plain', b'complete'))
+            self.send_response(200); self.send_header('Content-Type', mime)
+            self.send_header('Content-Length', str(len(body))); self.end_headers()
             time.sleep(1.1)  # Headers alone do not finish the validation.
             self.wfile.write(body); return
         if path == '/accounts/edit/':
+            if self.server.editor_redirect in ('refusal', 'wrapped-refusal', 'accepted'):
+                self.reply(b'<nav><a href="/fixture/">Profile</a></nav><script>fetch("/editor-validation")</script>'); return
+            if self.server.editor_redirect == 'late-name':
+                self.reply(b'''<nav></nav><script>setTimeout(() => {
+                    document.querySelector('nav').innerHTML = '<a href="/fixture/">Profile</a>';
+                    setTimeout(() => location.assign('/challenge/'), 180);
+                }, 1000)</script>'''); return
             if self.server.editor_redirect:
                 check = ('setTimeout(() => location.assign("/challenge/"), 100)' if self.server.editor_redirect == 'timer'
                          else 'fetch("/editor-validation").then(r => r.text()).then(() => location.assign("/challenge/"))')
@@ -97,12 +113,17 @@ class Fixture(BaseHTTPRequestHandler):
         elif path == '/accounts/login/':
             action = origin.replace('127.0.0.1', 'localhost') + '/offsite' if self.server.offsite_form else '/form-login'
             html = f'<form action="{action}" method="post"><input name="username"><input name="password" type="password"><button>Log in</button></form>'
+            if self.server.async_submit in ('success', 'default-override', 'unrelated'):
+                html = html.replace('</form>', '<button formaction="/incidental">Other</button></form>')
+            if self.server.async_submit == 'default-override':
+                html = html.replace('action="/form-login"', 'action="/not-selected"', 1).replace(
+                    '<button>Log in', '<button formaction="/form-login">Log in')
             if self.server.async_submit == 'success':
                 html += '''<form hidden action="/form-code" method="post"><input autocomplete="one-time-code"><button>OK</button></form>
                 <script>for (const form of document.forms) form.onsubmit = async e => {
                     e.preventDefault(); await fetch(form.action, {method:'POST'}); form.hidden = true;
                     if (form === document.forms[0]) document.forms[1].hidden = false; };</script>'''
-            if self.server.async_submit in ('/form-login', 'unrelated', 'rejected'):
+            if self.server.async_submit in ('/form-login', 'unrelated', 'rejected', 'unconfirmed'):
                 target = '/incidental' if self.server.async_submit == 'unrelated' else '/form-login'
                 html += f'''<input autocomplete="one-time-code" hidden><script>document.forms[0].onsubmit = e => {{
                     e.preventDefault(); document.querySelector('[hidden]').hidden = false;
@@ -382,14 +403,13 @@ class BrowserPagesTest(unittest.TestCase):
                 self.assertNotIsInstance(err.exception, TwoFactorAuthRequiredException)
 
     def test_delayed_editor_challenge_and_cookie_rotation(self):
-        for mode in ('timer', 'pending-fetch'):
+        for mode in ('timer', 'pending-fetch', 'late-name'):
             with self.subTest(mode=mode):
                 self.server.seen.clear()
                 self.server.editor_redirect = mode
                 with self.assertRaises(LoginException):
                     self.loader.test_login()
                 self.assertIn('/challenge/', [p for p, _ in self.server.seen])
-        self.assertTrue(any(p == '/editor-validation' for p, _ in self.server.seen))
         self.server.editor_redirect = False
         self.server.rotate = True
         self.assertEqual(self.loader.test_login(), 'fixture')
@@ -397,6 +417,28 @@ class BrowserPagesTest(unittest.TestCase):
         with self.ctx.get_raw(self.origin + '/asset.jpg') as image:
             self.assertEqual(image.status_code, 200)
         self.assertEqual(self.server.transfers[-1][-1], 'sessionid=rotated')
+
+    def test_editor_validation_body_precedes_visible_username(self):
+        for mode in ('refusal', 'wrapped-refusal', 'accepted'):
+            with self.subTest(mode=mode):
+                self.server.seen.clear()
+                self.server.editor_redirect = mode
+                if mode == 'accepted':
+                    self.assertEqual(self.loader.test_login(), 'fixture')
+                else:
+                    with self.assertRaisesRegex(LoginException, 'restricted'):
+                        self.loader.test_login()
+                self.assertIn('/editor-validation', [p for p, _ in self.server.seen])
+                self.assertNotIn('/challenge/', [p for p, _ in self.server.seen])
+                self.assertEqual(self.server.posts, [])
+
+    def test_default_submitter_action_overrides_form_action(self):
+        self.server.async_submit = 'default-override'
+        with self.assertRaises(TwoFactorAuthRequiredException):
+            self.loader.login('fixture', 'fixture-only')
+        self.loader.two_factor_login('123456')
+        self.assertEqual(self.server.posts, ['/form-login', '/form-code'])
+        self.assertEqual(self.ctx.username, 'fixture')
 
     def test_async_post_must_finish_before_advancing(self):
         for path in ('/form-login', '/form-code'):
@@ -422,11 +464,13 @@ class BrowserPagesTest(unittest.TestCase):
         self.assertEqual(self.server.posts, ['/form-login', '/form-code'])
         self.assertEqual(self.ctx.username, 'fixture')
 
-    def test_http_ok_restriction_is_not_two_factor(self):
-        self.server.async_submit = 'rejected'
-        with self.assertRaisesRegex(LoginException, 'restricted') as err:
-            self.loader.login('fixture', 'fixture-only')
-        self.assertNotIsInstance(err.exception, TwoFactorAuthRequiredException)
+    def test_http_ok_without_positive_auth_result_is_not_two_factor(self):
+        for mode in ('rejected', 'unconfirmed'):
+            with self.subTest(mode=mode):
+                self.server.async_submit = mode
+                with self.assertRaises(LoginException) as err:
+                    self.loader.login('fixture', 'fixture-only')
+                self.assertNotIsInstance(err.exception, TwoFactorAuthRequiredException)
 
     def test_unrelated_post_does_not_confirm_login_submission(self):
         self.server.async_submit = 'unrelated'

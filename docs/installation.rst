@@ -29,8 +29,12 @@ Changing session or connection settings can replace a tab. Password and 2FA
 entry use a temporary Camoufox process with automatic HTTP redirects disabled.
 Same-origin form redirects that require a fresh GET are followed without the
 password or code; redirects requiring POST replay are refused. To advance, the
-browser must complete a POST to the submitted form's declared destination and
-settle on the next step. A pre-existing session cookie, an optimistic UI change
+browser must complete a POST to the effective destination of the submit button
+it activates (or the form action if there is no button) and settle on the next
+step. An inactive button's alternative destination cannot confirm that POST.
+For an XHR/fetch submission, the response must explicitly confirm authentication
+or request two-factor verification; a generic HTTP 200 is insufficient.
+A pre-existing session cookie, an optimistic UI change
 or an unrelated successful request does not confirm a submission. If a form
 uses an unidentifiable destination or an unsupported flow, import a manually
 authenticated browser session rather than retrying. Archive tabs retain normal browser redirect behavior.
@@ -62,8 +66,10 @@ client-certificate overrides are not supported.
 
 ``test_login()`` opens the profile editor with the current session and reads the
 signed-in username after the document has loaded and observed account-page
-navigation, XHR and fetch requests have finished. The result describes that
-observation, not checks the site may schedule later. An absent session or a
+navigation, XHR and fetch requests have finished. Explicit verification denials
+in those responses take precedence over a visible profile link, even with HTTP
+200. The same identity must remain visible across a quiet interval before it
+is returned. This describes that observation, not future checks. An absent session or a
 confirmed login page returns ``None``. A restriction or a check that does not
 settle within the timeout stops login rather than prompting for credentials.
 There is no fallback to the legacy GraphQL login check. This verifies
