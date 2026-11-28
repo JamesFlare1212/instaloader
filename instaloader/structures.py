@@ -132,13 +132,8 @@ PostLocation.has_public_page.__doc__ = "Whether location has a public page."
 PostLocation.lat.__doc__ = "Latitude (:class:`float` or None)."
 PostLocation.lng.__doc__ = "Longitude (:class:`float` or None)."
 
-# This regular expression is by MiguelX413
 _hashtag_regex = re.compile(r"(?:#)((?:\w){1,150})")
 
-# This regular expression is modified from jStassen, adjusted to use Python's \w to
-# support Unicode and a word/beginning of string delimiter at the beginning to ensure
-# that no email addresses join the list of mentions.
-# http://blog.jstassen.com/2016/03/code-regex-for-instagram-username-and-hashtags/
 _mention_regex = re.compile(r"(?:^|\W|_)(?:@)(\w(?:(?:\w|(?:\.(?!\.))){0,28}(?:\w))?)", re.ASCII)
 
 
@@ -192,7 +187,6 @@ class Post:
         self._location: Optional[PostLocation] = None
         self._iphone_struct_ = None
         if 'iphone_struct' in node:
-            # if loaded from JSON with load_structure_from_file()
             self._iphone_struct_ = node['iphone_struct']
 
     @classmethod
@@ -420,10 +414,6 @@ class Post:
             if 'username' in self._node['owner']:
                 owner_struct = self._node['owner']
             else:
-                # Sometimes, the 'owner' structure does not contain the username, only the user's ID.  In that case,
-                # this call triggers downloading of the complete Post metadata struct, where the owner username
-                # is contained.
-                # Note that we cannot use Profile.from_id() here since that would lead us into a recursion.
                 owner_struct = self._full_metadata['owner']
             self._owner_profile = Profile(self._context, owner_struct)
         return self._owner_profile
@@ -436,9 +426,6 @@ class Post:
     @property
     def owner_id(self) -> int:
         """The ID of the Post's owner."""
-        # The ID may already be available, e.g. if the post instance was created
-        # from an `hashtag.get_posts()` iterator, so no need to make another
-        # http request.
         if 'owner' in self._node and 'id' in self._node['owner']:
             return self._node['owner']['id']
         else:
@@ -613,8 +600,6 @@ class Post:
     @property
     def comments(self) -> int:
         """Comment count including answers"""
-        # If the count is already present in `self._node`, do not use `self._field` which could trigger fetching the
-        # full metadata dict.
         comments = self._node.get('edge_media_to_comment')
         if comments and 'count' in comments:
             return comments['count']
@@ -716,12 +701,10 @@ class Profile:
         self._has_public_story: Optional[bool] = None
         self._node = node
         self._has_full_metadata = False
-        # The profile's data embedded in its page, including its first posts, if loaded from there when not logged in
         self._browser_links: List[str] = []
         self._browser_reels_tab: Optional[bool] = None
         self._iphone_struct_ = None
         if 'iphone_struct' in node:
-            # if loaded from JSON with load_structure_from_file()
             self._iphone_struct_ = node['iphone_struct']
 
     @classmethod
@@ -763,7 +746,6 @@ class Profile:
 
     def _asdict(self):
         json_node = self._node.copy()
-        # remove posts to avoid "Circular reference detected" exception
         json_node.pop('edge_media_collections', None)
         json_node.pop('edge_owner_to_timeline_media', None)
         json_node.pop('edge_saved_media', None)
@@ -788,7 +770,6 @@ class Profile:
             normalized['id'] = normalized['pk']
         if 'edge_owner_to_timeline_media' not in normalized and 'media_count' in normalized:
             normalized['edge_owner_to_timeline_media'] = {'count': normalized['media_count']}
-        # The logged-out profile page has all_media_count instead.
         if 'edge_owner_to_timeline_media' not in normalized and 'all_media_count' in normalized:
             normalized['edge_owner_to_timeline_media'] = {'count': normalized['all_media_count']}
         if 'edge_followed_by' not in normalized and 'follower_count' in normalized:
@@ -1053,7 +1034,6 @@ class StoryItem:
         self._owner_profile = owner_profile
         self._iphone_struct_ = None
         if 'iphone_struct' in node:
-            # if loaded from JSON with load_structure_from_file()
             self._iphone_struct_ = node['iphone_struct']
 
     def _asdict(self):
@@ -1451,7 +1431,6 @@ class Hashtag:
 
     def _asdict(self):
         json_node = self._node.copy()
-        # remove posts
         json_node.pop("edge_hashtag_to_top_posts", None)
         json_node.pop("top", None)
         json_node.pop("edge_hashtag_to_media", None)
@@ -1710,7 +1689,6 @@ def load_structure(context: InstaloaderContext, json_structure: dict) -> JsonExp
                 json_structure['node']['first_node'] = None
             return FrozenNodeIterator(**json_structure['node'])
     elif 'shortcode' in json_structure:
-        # Post JSON created with Instaloader v3
         return Post.from_shortcode(context, json_structure['shortcode'])
     raise InvalidArgumentException("Passed json structure is not an Instaloader JSON")
 

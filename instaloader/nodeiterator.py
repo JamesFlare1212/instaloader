@@ -177,8 +177,6 @@ class NodeIterator(Iterator[T]):
            What is considered the first item can be overridden.
         """
         if self._first_item is None:
-            # Restore _first_item from _first_node. Needed after thawing, since
-            # FrozenNodeIterator stores the node, not the item.
             self._first_item = (
                 self._node_wrapper(self._first_node)
                 if self._first_node is not None
