@@ -1,9 +1,6 @@
 # Instaloader Documentation
 
-This directory contains sources for the Instaloader documentation.
-
-The documentation is hosted at:
-https://instaloader.github.io/
+Build this checkout for the Camoufox branch documentation. The [hosted manual](https://instaloader.github.io/) describes upstream Instaloader.
 
 ## Build
 

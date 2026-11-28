@@ -117,13 +117,9 @@ AI Policy
 Proposing Features
 ------------------
 
-.. goal-start
-
 This branch reads data exposed by the Instagram web interface and makes it
 available as Python objects and through the command line. Opening the Stories
 viewer may mark a story as seen.
-
-.. goal-end
 
 Prior spending effort on implementing a new feature, it might be appropriate to
 clarify how it could fit into the project's scope or discuss implementation
