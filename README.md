@@ -28,4 +28,14 @@ python run.py --login YOUR_USERNAME --no-profile-pic --dirname-pattern ".downloa
 python run.py --login YOUR_USERNAME --dirname-pattern ".download/first-post" -- -SHORTCODE
 ```
 
-[命令行参数参考](docs/cli.md) · [使用与限制](docs/usage.md) · [开发、测试与打包](docs/development.md)
+## 关注、粉丝列表和扫描任务
+
+```sh
+python run.py --login YOUR_USERNAME --list-following > following.tsv
+python run.py --login YOUR_USERNAME --list-followers PROFILE > followers.tsv
+python run.py --config scan.toml --task following selected
+```
+
+前两条命令分别导出当前账号的关注列表和指定账号的粉丝列表，包含 ID、用户名和昵称，不下载内容。运行扫描任务前，把 [scan.example.toml](scan.example.toml) 复制为 `scan.toml`，填好登录账号、扫描栏目和目标。任务按命令行列出的顺序运行。
+
+[命令行参数参考](docs/cli.md) · [配置扫描任务与使用限制](docs/usage.md) · [开发、测试与打包](docs/development.md)

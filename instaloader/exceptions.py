@@ -39,6 +39,10 @@ class TwoFactorAuthRequiredException(LoginException):
     pass
 
 
+class BrowserVerificationRequiredException(TwoFactorAuthRequiredException):
+    pass
+
+
 class InvalidArgumentException(InstaloaderException):
     pass
 
@@ -78,3 +82,10 @@ class AbortDownloadException(Exception):
 
     .. versionadded:: 4.7
     """
+
+
+class RateLimited(AbortDownloadException):
+    def __init__(self, url, retry_after=None, server_date=None, *, additional=()):
+        super().__init__(f'HTTP 429 at {url}; stopping.')
+        self.url = url
+        self.notices = [(url, retry_after, server_date), *additional]

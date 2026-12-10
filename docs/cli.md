@@ -26,6 +26,17 @@
 | `filename.json`、`filename.json.xz` | 从已有 Post 或 StoryItem 元数据重新下载，以元数据所在目录作为目标；不接受 Profile JSON。媒体下载仍可能需要联网和登录。 |
 | `+args.txt` | 从文本文件读取目标和选项，每行一个参数，不写 shell 引号。例如依次写三行：`--login`、`YOUR_USERNAME`、`nasa`。 |
 
+## 关注列表与扫描任务
+
+| 参数 | 用法 |
+| --- | --- |
+| `--list-following [PROFILE]` | 打印指定账号关注的人；省略 `PROFILE` 时打印当前登录账号关注的人。 |
+| `--list-followers [PROFILE]` | 打印指定账号的粉丝；省略 `PROFILE` 时打印当前登录账号的粉丝。 |
+| `--config FILE` | 从 TOML 配置运行[扫描任务](usage.md#配置扫描任务)。任务指定登录账号、目标和栏目，不与命令行的目标、登录来源或栏目开关混用。 |
+| `--task NAME [NAME ...]` | 按给定顺序运行一个或多个 `[tasks.NAME]`；只有一个配置任务时可省略。 |
+
+两种列表命令都需要 `--login` 或 `--load-cookies`，只输出 `id`、`username`、`nickname` 三列。不下载内容；不能同时使用两种列表命令，也不能与下载目标或 `--config` 混用。
+
 ## 主页下载范围
 
 | 参数 | 对默认行为的改变 |
@@ -45,7 +56,7 @@
 | 参数 | 用法 |
 | --- | --- |
 | `--slide 选择器` | 只取轮播帖的指定项，默认全部。序号从 1 起；`2` 取第 2 项，`2-4` 包含两端，`last` 取末项，`3-last` 从第 3 项到末项。 |
-| `--no-pictures` | 跳过帖子的图片及视频缩略图，但保留视频；不能与 `--fast-update` 合用。不是跳过主页头像的开关。 |
+| `--no-pictures` | 跳过帖子的图片及视频缩略图，但保留视频。不是跳过主页头像的开关。 |
 | `-V`、`--no-videos` | 跳过视频文件，不自动关闭缩略图。 |
 | `--no-video-thumbnails` | 不另存视频缩略图；不影响帖子里的普通图片。 |
 | `-G`、`--geotags` | 登录后，若帖子提供位置，另存含地点名和地图链接的文本；可能需要额外请求。 |
@@ -64,7 +75,7 @@
 | `-c N`、`--count N` | 对每个话题、地点、`:feed` 或 `:saved` 最多尝试前 N 条帖子。按筛选前的序号计，不保证得到 N 个文件；不限制普通主页。 |
 | `--post-filter 表达式`、`--only-if 表达式` | 下载列表中使 Python 表达式为真的帖子；变量名对应 `Post` 属性。例如 `--post-filter "is_video and date_utc >= datetime(2025, 1, 1)"`。也适用于 Post JSON 目标，但直接指定短码不会筛选。 |
 | `--storyitem-filter 表达式` | 按 `StoryItem` 属性筛选 Story 或精选中的条目，例如 `--storyitem-filter "is_video"`。筛选表达式只使用自己信任的输入。 |
-| `-F`、`--fast-update` | 兼容选项：和默认行为一样，跳过已有媒体文件，继续翻页补齐缺项；与 `--no-pictures` 互斥。 |
+| `-F`、`--fast-update` | 按 shortcode 跳过本地已归档的整帖，继续扫描后续帖子，不检查帖内缺项。不加此选项时按文件补缺；所有模式都跳过已有媒体文件。 |
 | `--latest-stamps [文件]` | 按主页保存最近下载时间，用于下次增量更新，即使媒体目录已移走。省略文件名时使用配置目录的 `latest-stamps.ini`。为免把用户名当文件名，写 `python run.py nasa --latest-stamps` 或 `python run.py --latest-stamps=.download/stamps.ini nasa`。 |
 
 ## 登录与会话
@@ -97,10 +108,12 @@
 | --- | --- |
 | `--headless true`、`--headless false` | `true` 隐藏浏览器窗口，`false` 显示窗口。显式指定时优先于环境变量；省略整个选项时默认无头，除非设置了 `INSTALOADER_CAMOUFOX_HEADED=1`。 |
 | `--user-agent 字符串` | 指定浏览器 User-Agent；默认使用 Camoufox 自身的值。 |
-| `-S`、`--no-sleep` | 关闭主动等待（包括内容页之间的间隔），遇到 HTTP 429 或明确拒绝访问时仍会停止。 |
+| `-S`、`--no-sleep` | 关闭常规换页间隔和媒体连接错误重试前的等待；不关闭 429 冷却。 |
 | `--max-connection-attempts N` | 媒体传输发生可重试的连接错误时，最多尝试 N 次（含首次），默认 `3`；设为 `1` 不重试。请用正整数，本 fork 的媒体重试不支持用 `0` 无限重试。 |
-| `--request-timeout 秒` | 单次请求超时，默认 `300` 秒，可用小数；不是整个任务的时限。 |
+| `--request-timeout 秒` | 单次请求超时，默认 `300` 秒，可用小数。每批帖子列表也受此时限约束（设为 `0` 时列表仍限 `300` 秒）；超时会重建下载浏览器，不把未读完的列表算作完成。不是整个任务的时限。 |
 | `--abort-on 状态码列表` | 收到列出的 HTTP 状态时直接中止而非重试；多个 100–599 范围内的状态码用逗号连接，例如 `--abort-on 500,503`。不替换后端已有的访问保护。 |
+| `--retry-429` | 临时 HTTP 429 时冷却后重试当前读取或媒体下载。冷却依次至少 5、10、20、40、60 分钟，遵守更长的 `Retry-After`；默认不启用。不会重试登录表单或覆盖 `--abort-on 429`。 |
+| `--request-log FILE` | 写入新建的 JSONL 文件，记录请求起始时间、状态码、`Retry-After` 和冷却。不记录 Cookie、查询参数或请求体。 |
 | `-q`、`--quiet` | 抑制常规下载日志，保留错误；无人值守任务应预先准备有效会话，避免需要交互验证。 |
 | `--no-iphone` | 兼容选项；本 fork 不使用移动 API，省略也不会启用它。 |
 | `--commit-mode` | 隐藏的旧参数；解析器接受，但不改变下载或写盘行为。 |

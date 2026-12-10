@@ -49,6 +49,23 @@ class ModelSnapshotsTest(unittest.TestCase):
                         self.assertEqual(get_json_structure(loaded)['node'], expected)
         self.assertEqual(profile.mediacount, 9)
 
+    def test_selected_sidecar_video_hydrates_only_when_needed(self):
+        image = {'node': {'is_video': False, 'display_url': 'image'}}
+        video = {'is_video': True, 'display_url': 'cover'}
+        post = Post(None, {'shortcode': 'B', '__typename': 'GraphSidecar',
+                           'edge_sidecar_to_children': {'edges': [image, {'node': video}]}})
+        detail = {'edge_sidecar_to_children': {'edges': [image, {'node': dict(video, video_url='video')}]}}
+        with patch('instaloader.browserpages.post_data', return_value=detail) as fetch:
+            self.assertFalse(next(post.get_sidecar_nodes(end=0)).is_video)
+            fetch.assert_not_called()
+            self.assertEqual(next(post.get_sidecar_nodes(start=1)).video_url, 'video')
+            fetch.assert_called_once_with(None, '/p/B/', 'B')
+
+    def test_observed_hashtag_aliases_do_not_fetch(self):
+        tag = Hashtag(None, {'name': 'Tag', 'following': False, 'media_count': 0})
+        self.assertIs(tag.is_following, False)
+        self.assertEqual(tag.mediacount, 0)
+
     def test_public_story_uses_profile_links(self):
         node = {'id': '9', 'username': 'Owner'}
         for links, visible in (([], False), (['/stories/owner/'], True)):

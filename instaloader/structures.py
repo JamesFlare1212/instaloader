@@ -150,7 +150,9 @@ def _caption(node: Dict[str, Any]) -> Optional[str]:
     if "edge_media_to_caption" in node and node["edge_media_to_caption"]["edges"]:
         text = node["edge_media_to_caption"]["edges"][0]["node"]["text"]
     else:
-        text = node["caption"] if "caption" in node else None
+        text = node.get('caption')
+        if isinstance(text, dict):
+            text = text.get('text')
     return normalize("NFC", text) if text is not None else None
 
 
@@ -183,11 +185,12 @@ class Post:
     """
 
     def __init__(self, context: InstaloaderContext, node: Dict[str, Any],
-                 owner_profile: Optional['Profile'] = None):
+                 owner_profile: Optional['Profile'] = None, *, load_node: Optional[Callable[[], dict]] = None):
         assert 'shortcode' in node or 'code' in node
 
         self._context = context
-        self._node = node
+        self._summary = node
+        self._load_node = load_node
         self._owner_profile = owner_profile
         self._full_metadata_dict: Optional[Dict[str, Any]] = None
         self._location: Optional[PostLocation] = None
@@ -195,11 +198,23 @@ class Post:
         if 'iphone_struct' in node:
             self._iphone_struct_ = node['iphone_struct']
 
+    @property
+    def _node(self) -> dict:
+        if self._load_node is not None:
+            self._summary = self._load_node()
+            self._full_metadata_dict = self._summary
+            self._iphone_struct_ = self._summary.get('iphone_struct')
+            self._load_node = None
+        return self._summary
+
     @classmethod
-    def from_shortcode(cls, context: InstaloaderContext, shortcode: str) -> "Post":
-        """Create a post object from a given shortcode"""
+    def from_shortcode(cls, context: InstaloaderContext, shortcode: str, *, lazy: bool = False) -> "Post":
+        """Create a post by shortcode, optionally deferring the detail request until needed."""
         post = cls(context, {'shortcode': shortcode})
-        post._node = post._full_metadata
+        if lazy:
+            post._load_node = lambda: post._full_metadata
+        else:
+            post._summary = post._full_metadata
         return post
 
     @classmethod
@@ -275,9 +290,9 @@ class Post:
             "full_name": media["user"].get("full_name", ""),
         }
         candidates = (media.get("image_versions2") or {}).get("candidates") or []
-        pic_json["display_url"] = candidates[0]["url"] if candidates else None
+        pic_json["display_url"] = browserpages.first_post_url(candidates)
         video_versions = media.get("video_versions") or []
-        pic_json["video_url"] = video_versions[0]["url"] if video_versions else None
+        pic_json["video_url"] = browserpages.first_post_url(video_versions)
         pic_json["video_duration"] = media.get("video_duration")
         pic_json["video_view_count"] = media.get("view_count")
         pic_json["video_play_count"] = media.get("play_count")
@@ -305,9 +320,9 @@ class Post:
                     "is_video": item_type == 2,
                 }
                 item_candidates = (item.get("image_versions2") or {}).get("candidates") or []
-                node["display_url"] = item_candidates[0]["url"] if item_candidates else ""
+                node["display_url"] = browserpages.first_post_url(item_candidates) or ""
                 item_videos = item.get("video_versions") or []
-                node["video_url"] = item_videos[0]["url"] if item_videos else None
+                node["video_url"] = browserpages.first_post_url(item_videos)
                 if item.get("accessibility_caption") is not None:
                     node["accessibility_caption"] = item["accessibility_caption"]
                 carousel_nodes.append({"node": node})
@@ -356,7 +371,7 @@ class Post:
     @property
     def shortcode(self) -> str:
         """Media shortcode. URL of the post is instagram.com/p/<shortcode>/."""
-        return self._node['shortcode'] if 'shortcode' in self._node else self._node['code']
+        return self._summary['shortcode'] if 'shortcode' in self._summary else self._summary['code']
 
     @property
     def mediaid(self) -> int:
@@ -482,9 +497,10 @@ class Post:
 
     def _get_timestamp_date_created(self) -> float:
         """Timestamp when the post was created"""
-        return (self._node["date"]
-                if "date" in self._node
-                else self._node["taken_at_timestamp"])
+        if 'date' in self._summary:
+            return self._summary['date']
+        node = self._node
+        return node['date'] if 'date' in node else node['taken_at_timestamp']
 
     def get_is_videos(self) -> List[bool]:
         """
@@ -501,7 +517,14 @@ class Post:
         if self.typename == 'GraphSidecar':
             edges = self._field('edge_sidecar_to_children', 'edges')
             last = len(edges) - 1
-            for edge in edges[(last if start < 0 else start):(last if end < 0 else end) + 1]:
+            selected = slice(last if start < 0 else start, (last if end < 0 else end) + 1)
+            if any(e['node']['is_video'] and not browserpages.usable_post_url(e['node'].get('video_url'))
+                   for e in edges[selected]):
+                refreshed = self._full_metadata.get('edge_sidecar_to_children', {}).get('edges', [])
+                if len(refreshed) != len(edges):
+                    raise BadResponseException(f'Carousel size changed for {self.shortcode}.')
+                edges = refreshed
+            for edge in edges[selected]:
                 node = edge['node']
                 yield PostSidecarNode(node['is_video'], node['display_url'], node.get('video_url'))
 
@@ -697,7 +720,7 @@ class Profile:
         self._context = context
         self._node = node
         self._has_full_metadata = False
-        self._following_row = False
+        self._relation_row = False
         self._browser_links: List[str] = []
         self._browser_reels_tab: Optional[bool] = None
         self._iphone_struct_ = None
@@ -715,9 +738,9 @@ class Profile:
         return profile
 
     @classmethod
-    def _from_following_row(cls, context: InstaloaderContext, row: Dict[str, Any]) -> "Profile":
+    def _from_relation_row(cls, context: InstaloaderContext, row: Dict[str, Any]) -> "Profile":
         profile = cls(context, row)
-        profile._following_row = True
+        profile._relation_row = True
         context.profile_id_cache[profile.userid] = profile
         return profile
 
@@ -747,7 +770,7 @@ class Profile:
         return cls.from_username(context, name)
 
     def _asdict(self):
-        if self._following_row:
+        if self._relation_row:
             self._obtain_metadata()
         json_node = self._node.copy()
         json_node.pop('edge_media_collections', None)
@@ -995,7 +1018,7 @@ class Profile:
     def get_posts(self) -> NodeIterator[Post]:
         self.check_viewer_access()
         return browserpages.grid(self._context, f'/{self.username}/', self.username,
-                                 seed_view=self._context.take_profile_grid(self.username, self.userid))
+                                 seed_view=self._context.take_profile_grid(self.username, self.userid), profile_id=self.userid)
 
     def get_saved_posts(self) -> NodeIterator[Post]:
         if self.username != self._context.username:
@@ -1004,7 +1027,7 @@ class Profile:
 
     def get_tagged_posts(self) -> NodeIterator[Post]:
         self.check_viewer_access()
-        return browserpages.grid(self._context, f'/{self.username}/tagged/')
+        return browserpages.grid(self._context, f'/{self.username}/tagged/', profile_id=self.userid)
 
     def get_reels(self) -> NodeIterator[Post]:
         self.check_viewer_access()
@@ -1029,7 +1052,7 @@ class Profile:
         return browserpages.followed_hashtags(self._context, self.username, self.userid)
 
     def get_followers(self) -> NodeIterator['Profile']:
-        return browserpages.people(self._context, f'/{self.username}/followers/')
+        return browserpages.followers(self._context, self.username, self.userid)
 
     def get_followees(self) -> NodeIterator['Profile']:
         return browserpages.followees(self._context, self.username, self.userid)
@@ -1101,7 +1124,9 @@ class StoryItem:
     def owner_profile(self) -> Profile:
         """:class:`Profile` instance of the story item's owner."""
         if not self._owner_profile:
-            self._owner_profile = Profile.from_id(self._context, self._node['owner']['id'])
+            owner = self._node['owner']
+            self._owner_profile = (Profile(self._context, owner) if owner.get('username') else
+                                   Profile.from_id(self._context, int(owner['id'])))
         assert self._owner_profile is not None
         return self._owner_profile
 
@@ -1478,10 +1503,10 @@ class Hashtag:
 
     @property
     def is_following(self) -> bool:
-        try:
-            return self._metadata("is_following")
-        except KeyError:
-            return bool(self._metadata("following"))
+        if not {'is_following', 'following'}.intersection(self._node):
+            self._obtain_metadata()
+        key = 'is_following' if 'is_following' in self._node else 'following'
+        return bool(_observed_field(self._node, (key,)))
 
     def get_top_posts(self) -> Iterator[Post]:
         path = '/explore/tags/' + browserpages.segment(self.name, r'\w+') + '/'
@@ -1495,10 +1520,11 @@ class Hashtag:
         The number of posts with a certain hashtag may differ from the number of posts that can actually be accessed, as
         the hashtag count might include private posts
         """
-        try:
-            return self._metadata("edge_hashtag_to_media", "count")
-        except KeyError:
-            return self._metadata("media_count")
+        edge = 'edge_hashtag_to_media'
+        if edge not in self._node and 'media_count' not in self._node:
+            self._obtain_metadata()
+        keys = (edge, 'count') if 'count' in (self._node.get(edge) or {}) else ('media_count',)
+        return _observed_field(self._node, keys)
 
     def get_posts(self) -> Iterator[Post]:
         return self.get_posts_resumable()

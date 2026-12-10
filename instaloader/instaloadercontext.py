@@ -7,6 +7,8 @@ import sys
 import time
 from weakref import WeakKeyDictionary
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import partial
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
@@ -16,6 +18,7 @@ import requests.utils
 from . import browserpages
 from .camoufoxtransport import CamoufoxTransport, browser_cookie_records, cookie_jar_from_browser
 from .exceptions import *
+from .requestlog import request_address
 
 
 class _SessionReader(pickle.Unpickler):
@@ -24,6 +27,31 @@ class _SessionReader(pickle.Unpickler):
 
 
 _SESSION_SCOPE = b'\ninstaloader-cookie-scope-v1\n'
+_RATE_LIMIT_WAITS = (300, 600, 1200, 2400, 3600)
+
+
+def _retry_after(value, server_date):
+    if not value:
+        return 0
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        try:
+            return int(value)
+        except ValueError:
+            return float('inf')
+    try:
+        deadline = parsedate_to_datetime(value)
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    try:
+        sent = parsedate_to_datetime(server_date)
+        if sent.tzinfo is None:
+            sent = sent.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        sent = datetime.now(timezone.utc)
+    return max(0, (deadline - sent).total_seconds())
 
 
 def default_user_agent() -> str:
@@ -59,6 +87,7 @@ class InstaloaderContext:
         self._next_page_at: WeakKeyDictionary[requests.Session, float] = WeakKeyDictionary()
         self.quiet = quiet
         self.max_connection_attempts = max_connection_attempts
+        self.retry_429 = False
         del iphone_support
         self.iphone_support = False
 
@@ -73,6 +102,7 @@ class InstaloaderContext:
         self._profile_grid = None
         self.collect_grid_media = False
         self.use_grid_media = False
+        self.archived_post_date: Optional[Callable[[str], Optional[float]]] = None
         self.grid_needs_caption = True
 
     def remember_profile_grid(self, name, userid, view):
@@ -217,7 +247,11 @@ class InstaloaderContext:
         if not any(c.name == 'sessionid' and c.value and not c.is_expired() for c in self._session.cookies):
             return None
         try:
-            return self._transport.editor_username(self._session, self.request_timeout)
+            recover = self.retry_429 and 429 not in self.fatal_status_codes
+            return self._retry_rate_limited('session_check', lambda: self._transport.editor_username(
+                self._session, self.request_timeout, recover_429=recover))
+        except RateLimited:
+            raise
         except (AbortDownloadException, ConnectionException, requests.RequestException) as err:
             raise LoginException('Unable to confirm the current session; stopping.') from err
 
@@ -226,6 +260,9 @@ class InstaloaderContext:
 
     def two_factor_login(self, two_factor_code):
         self.load_session(*self._transport.sign_in(None, code=two_factor_code, timeout=self.request_timeout))
+
+    def finish_browser_login(self, timeout):
+        self.load_session(*self._transport.finish_browser_login(timeout))
 
     def browser_session_guard(self):
         session, username = self._session, self.username
@@ -239,6 +276,42 @@ class InstaloaderContext:
     def release_collection(self, token):
         self._transport.release_collection(token)
 
+    def _retry_rate_limited(self, operation, call, reset=None):
+        waits = _RATE_LIMIT_WAITS if self.retry_429 and 429 not in self.fatal_status_codes else ()
+        log = self._transport.request_log
+        for attempt in range(len(waits) + 1):
+            try:
+                result = call()
+            except RateLimited as err:
+                if attempt == len(waits):
+                    if log is not None:
+                        log.event('rate_limit_stop', operation=operation, url=err.url, retries=attempt)
+                    raise
+                delay = max(waits[attempt], *(_retry_after(value, date) for _, value, date in err.notices))
+                if delay > 7 * 86400:
+                    if log is not None:
+                        log.event('rate_limit_stop', operation=operation, url=err.url, retries=attempt,
+                                  reason='retry_after_exceeds_seven_days')
+                    raise AbortDownloadException(f'{err} Retry-After exceeds seven days.') from err
+                self._transport.close_session(self._session)
+                if reset is not None:
+                    reset()
+                if log is not None:
+                    log.event('cooldown', operation=operation, url=err.url, seconds=delay, retry=attempt + 1)
+                destination = str(err).partition(' Diagnostics: ')[2]
+                diagnostics = f' Diagnostics: {destination}' if destination else ''
+                self.error(f'HTTP 429 at {err.url}; cooling down for {delay:g}s '
+                           f'(retry {attempt + 1}/{len(waits)}).{diagnostics}', repeat_at_end=False)
+                time.sleep(delay)
+                if log is not None:
+                    log.event('rate_limit_retry', operation=operation, url=err.url, retry=attempt + 1)
+            else:
+                if attempt:
+                    if log is not None:
+                        log.event('operation_resumed', operation=operation, retries=attempt)
+                    self.log(f'Resumed {operation} after cooldown.', flush=True)
+                return result
+
     def browser_page(self, path, select=None, *, scroll=False, viewer=False, panel=None, collection=None):
         session = self._session
         if self.sleep and session in self._next_page_at:
@@ -246,8 +319,10 @@ class InstaloaderContext:
             if remaining > 0:
                 time.sleep(remaining)
         try:
-            return self._transport.visit(session, path, select, scroll, viewer,
-                                         self.request_timeout, self.fatal_status_codes, panel, collection)
+            reset = panel.reset if isinstance(panel, browserpages._ProfileRelationPanel) else None
+            return self._retry_rate_limited(path, lambda: self._transport.visit(
+                session, path, select, scroll, viewer, self.request_timeout, self.fatal_status_codes, panel,
+                collection), reset)
         finally:
             if self.sleep:
                 self._next_page_at[session] = time.monotonic() + random.triangular(2, 6, 3)
@@ -258,7 +333,10 @@ class InstaloaderContext:
             time.sleep(min(1.0 + random.expovariate(0.6), 15.0))
 
     def _raise_for_download_status(self, resp: requests.Response) -> None:
-        if resp.status_code in (401, 403, 429, *self.fatal_status_codes):
+        if resp.status_code == 429 and 429 not in self.fatal_status_codes:
+            raise RateLimited(request_address(resp.url), resp.headers.get('Retry-After'),
+                              resp.headers.get('Date'))
+        if resp.status_code in (401, 403, *self.fatal_status_codes):
             raise AbortDownloadException(f'Access to media refused (HTTP {resp.status_code}); stopping.')
         if resp.status_code == 404:
             raise QueryReturnedNotFoundException('Media not found.')
@@ -324,10 +402,21 @@ class InstaloaderContext:
         .. versionchanged:: 4.16
            Removed the `_attempt` parameter.
         """
-        resp = self._session.get(url, stream=True)
-        self._raise_for_download_status(resp)
+        resp = self._media_request('GET', url, stream=True)
         resp.raw.decode_content = True
         return resp
+
+    def _media_request(self, method, url, **kwargs):
+        def transfer():
+            resp = self._session.request(method, url, **kwargs)
+            try:
+                self._raise_for_download_status(resp)
+            except BaseException:
+                resp.close()
+                raise
+            return resp
+
+        return self._retry_rate_limited('media', transfer)
 
     def get_and_write_raw(self, url: str, filename: str) -> None:
         """Downloads and writes raw data from the current browser session into a file.
@@ -342,6 +431,4 @@ class InstaloaderContext:
 
         .. versionadded:: 4.7.6
         """
-        resp = self._session.head(url, allow_redirects=allow_redirects)
-        self._raise_for_download_status(resp)
-        return resp
+        return self._media_request('HEAD', url, allow_redirects=allow_redirects)

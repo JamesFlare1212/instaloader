@@ -169,6 +169,55 @@ class _PostPathFormatter(_ArbitraryItemFormatter):
         return ret
 
 
+def _expand_filename(template: str, url: Callable[[], str]) -> str:
+    if '{filename}' in template:
+        return template.replace('{filename}', os.path.splitext(os.path.basename(urlparse(url()).path))[0])
+    return template
+
+
+def _read_post_node(path: Path) -> dict:
+    with (lzma.open(path, 'rb') if path.suffix == '.xz' else path.open('rb')) as source:
+        raw = source.read(4 * 1024 * 1024 + 1)
+    if len(raw) > 4 * 1024 * 1024:
+        return {}
+    data = json.loads(raw)
+    if path.suffix == '.post-id':
+        return data
+    return data['node'] if data['instaloader']['node_type'] == 'Post' else {}
+
+
+class _LocalPosts:
+    def __init__(self, loader, target):
+        self.pattern = os.path.dirname(os.path.join(loader.dirname_pattern, loader.filename_pattern))
+        self.target = target
+        self.sanitize_paths = loader.sanitize_paths
+        self.by_directory: dict[Path, dict[str, Optional[float]]] = {}
+        self.link_only = all(field in (None, 'target', 'shortcode') and '{' not in (spec or '')
+                             for _, field, spec, _ in string.Formatter().parse(self.pattern))
+
+    def codes(self, post):
+        template = _PostPathFormatter(post, self.sanitize_paths).format(self.pattern, target=self.target)
+        directory = Path(_expand_filename(template, lambda: post.url))
+        if directory not in self.by_directory:
+            codes: dict[str, Optional[float]] = {}
+            for path in directory.glob('*'):
+                if not path.name.endswith(('.json', '.json.xz', '.post-id')) or not path.is_file():
+                    continue
+                try:
+                    node = _read_post_node(path)
+                    code = node.get('shortcode') or node.get('code')
+                    if isinstance(code, str) and re.fullmatch(browserpages.CODE, code):
+                        stamp = node.get('date', node.get('taken_at_timestamp'))
+                        codes.setdefault(code, None)
+                        if isinstance(stamp, (int, float)):
+                            datetime.fromtimestamp(stamp)
+                            codes[code] = stamp
+                except (OSError, EOFError, lzma.LZMAError, ValueError, AttributeError, KeyError, TypeError, OverflowError):
+                    continue
+            self.by_directory[directory] = codes
+        return self.by_directory[directory]
+
+
 class Instaloader:
     """Instaloader Class.
 
@@ -676,7 +725,8 @@ class Instaloader:
 
         :raises BadCredentialsException: If the provided password is wrong.
         :raises TwoFactorAuthRequiredException: First step of 2FA login done, now call
-           :meth:`Instaloader.two_factor_login`.
+           :meth:`Instaloader.two_factor_login` or, for a browser verification request,
+           :meth:`Instaloader.finish_browser_login`.
         :raises LoginException: An error happened during login (for example, an invalid response was received).
            Or if the provided username does not exist.
 
@@ -696,16 +746,18 @@ class Instaloader:
         .. versionadded:: 4.2"""
         self.context.two_factor_login(two_factor_code)
 
+    def finish_browser_login(self, timeout: float = 300) -> None:
+        if self.context.quiet:
+            raise LoginException('Browser login requires interactive verification.')
+        self.context.log('Complete Instagram verification in the browser window.', flush=True)
+        self.context.finish_browser_login(timeout)
+
     @staticmethod
     def __prepare_filename(filename_template: str, url: Callable[[], str]) -> str:
         """Replace filename token inside filename_template with url's filename and assure the directories exist.
 
         .. versionadded:: 4.6"""
-        if "{filename}" in filename_template:
-            filename = filename_template.replace("{filename}",
-                                                 os.path.splitext(os.path.basename(urlparse(url()).path))[0])
-        else:
-            filename = filename_template
+        filename = _expand_filename(filename_template, url)
         os.makedirs(os.path.dirname(filename), exist_ok=True)
         return filename
 
@@ -716,24 +768,37 @@ class Instaloader:
         .. versionadded:: 4.1"""
         return _PostPathFormatter(item, self.sanitize_paths).format(self.filename_pattern, target=target)
 
-    def download_post(self, post: Post, target: Union[str, Path]) -> bool:
+    def download_post(self, post: Post, target: Union[str, Path], *, fast_update: bool = False) -> bool:
         """
         Download everything associated with one instagram post node, i.e. picture, caption and video.
 
         :param post: Post to download.
         :param target: Target name, i.e. profile name, #hashtag, :feed; for filename.
+        :param fast_update: Skip the entire post if its shortcode is archived locally.
         :return: True if something was downloaded, False otherwise, i.e. file was already there
         """
+
+        if fast_update and post.shortcode in _LocalPosts(self, target).codes(post):
+            self.context.log(f'{post} already archived')
+            return False
+
+        has_output = False
+        errors_before = len(self.context.error_log)
+
+        def media_exists(path):
+            nonlocal has_output
+            has_output = True
+            return self.__already_downloaded(path)
 
         def _all_already_downloaded(path_base, is_videos_enumerated) -> bool:
             if '{filename}' in self.filename_pattern:
                 return False
             for idx, is_video in is_videos_enumerated:
                 if self.download_pictures and (not is_video or self.download_video_thumbnails):
-                    if not self.__already_downloaded("{0}_{1}.jpg".format(path_base, idx)):
+                    if not media_exists("{0}_{1}.jpg".format(path_base, idx)):
                         return False
                 if is_video and self.download_videos:
-                    if not self.__already_downloaded("{0}_{1}.mp4".format(path_base, idx)):
+                    if not media_exists("{0}_{1}.mp4".format(path_base, idx)):
                         return False
             return True
 
@@ -762,23 +827,27 @@ class Instaloader:
                         if self.download_pictures and (video_url is None or self.download_video_thumbnails):
                             sidecar_filename = self.__prepare_filename(filename_template,
                                                                        lambda: sidecar_node.display_url)
-                            downloaded &= self.download_pic(filename=sidecar_filename, url=sidecar_node.display_url,
-                                                            mtime=post.date_local, filename_suffix=suffix)
+                            base = f'{sidecar_filename}_{suffix}' if suffix else sidecar_filename
+                            downloaded &= (not media_exists(base + '.jpg') and
+                                           self.download_pic(filename=sidecar_filename, url=sidecar_node.display_url,
+                                                             mtime=post.date_local, filename_suffix=suffix))
                         if video_url is not None and self.download_videos:
                             sidecar_filename = self.__prepare_filename(filename_template,
                                                                        lambda: video_url)
-                            downloaded &= self.download_pic(filename=sidecar_filename, url=video_url,
-                                                            mtime=post.date_local, filename_suffix=suffix)
+                            base = f'{sidecar_filename}_{suffix}' if suffix else sidecar_filename
+                            downloaded &= (not media_exists(base + '.mp4') and
+                                           self.download_pic(filename=sidecar_filename, url=video_url,
+                                                             mtime=post.date_local, filename_suffix=suffix))
                 else:
                     downloaded = False
         elif post.typename == 'GraphImage':
             if self.download_pictures:
-                downloaded = (not self.__already_downloaded(filename + ".jpg") and
+                downloaded = (not media_exists(filename + ".jpg") and
                               self.download_pic(filename=filename, url=post.url, mtime=post.date_local))
         elif post.typename == 'GraphVideo':
             if self.download_pictures and self.download_video_thumbnails:
                 with self.context.error_catcher("Video thumbnail of {}".format(post)):
-                    downloaded = (not self.__already_downloaded(filename + ".jpg") and
+                    downloaded = (not media_exists(filename + ".jpg") and
                                   self.download_pic(filename=filename, url=post.url, mtime=post.date_local))
         else:
             self.context.error("Warning: {0} has unknown typename: {1}".format(post, post.typename))
@@ -788,17 +857,23 @@ class Instaloader:
             self.save_caption(filename=filename, mtime=post.date_local, caption=metadata_string)
 
         if post.is_video and self.download_videos:
-            downloaded &= (not self.__already_downloaded(filename + ".mp4") and
+            downloaded &= (not media_exists(filename + ".mp4") and
                            self.download_pic(filename=filename, url=post.video_url, mtime=post.date_local))
 
         if self.download_geotags and post.location:
             self.save_location(filename, post.location, post.date_local)
+            has_output = True
 
         if self.download_comments:
             self.update_comments(filename=filename, post=post)
 
         if self.save_metadata:
             self.save_metadata_json(filename, post)
+        elif (has_output or self.download_comments or metadata_string) and len(self.context.error_log) == errors_before:
+            identity = json.dumps({'shortcode': post.shortcode, 'date': post.date_local.timestamp()}).encode()
+            marker = Path(filename + '.post-id')
+            if not marker.is_file() or marker.read_bytes() != identity:
+                marker.write_bytes(identity)
 
         self.context.log()
         return downloaded
@@ -823,13 +898,14 @@ class Instaloader:
                     raise
                 self.context.error(f'Stories of {label}: {err}')
                 continue
-            yield Story(self.context, group)
+            if group is not None:
+                yield Story(self.context, group)
 
     @_requires_login
     def download_stories(self,
                          userids: Optional[List[Union[int, Profile]]] = None,
                          fast_update: bool = False,
-                         filename_target: Optional[str] = ':stories',
+                         filename_target: Optional[str] = None,
                          storyitem_filter: Optional[Callable[[StoryItem], bool]] = None,
                          latest_stamps: Optional[LatestStamps] = None) -> None:
         """
@@ -837,9 +913,9 @@ class Instaloader:
         Opening the story viewer can mark stories as seen. Login is required.
 
         :param userids: List of user IDs or Profiles to be processed in terms of downloading their stories
-        :param fast_update: Compatibility flag; existing media files are skipped without stopping iteration.
+        :param fast_update: Only applies to posts; existing story media files are always skipped.
         :param filename_target: Replacement for {target} in dirname_pattern and filename_pattern
-               or None if profile name should be used instead
+               or None to use the profile's ：stories directory
         :param storyitem_filter: function(storyitem), which returns True if given StoryItem should be downloaded
         :param latest_stamps: Database with the last times each user was scraped
         :raises LoginRequiredException: If called without being logged in.
@@ -860,6 +936,7 @@ class Instaloader:
 
         for i, user_story in enumerate(self.get_stories(userids), start=1):
             name = user_story.owner_username
+            target = filename_target or Path(_PostPathFormatter.sanitize_path(name, self.sanitize_paths)) / '：stories'
             if profile_count is not None:
                 msg = "[{0:{w}d}/{1:{w}d}] Retrieving stories from profile {2}.".format(i, profile_count, name,
                                                                                         w=len(str(profile_count)))
@@ -882,7 +959,7 @@ class Instaloader:
                 self.context.log("[%3i/%3i] " % (count, totalcount), end="", flush=True)
                 count += 1
                 with self.context.error_catcher('Download story from user {}'.format(name)):
-                    self.download_storyitem(item, filename_target if filename_target else name)
+                    self.download_storyitem(item, target)
             if latest_stamps is not None and len(self.context.error_log) == errors_before:
                 latest_stamps.set_last_story_timestamp(name, scraped_timestamp)
 
@@ -950,7 +1027,7 @@ class Instaloader:
            feedback similar to the per-item download counter already present in this function.
 
         :param user: ID or Profile of the user whose highlights should get downloaded.
-        :param fast_update: Compatibility flag; existing media files are skipped without stopping iteration.
+        :param fast_update: Only applies to posts; existing story media files are always skipped.
         :param filename_target: Replacement for {target} in dirname_pattern and filename_pattern
                or None if profile name and the highlights' titles should be used instead
         :param storyitem_filter: function(storyitem), which returns True if given StoryItem should be downloaded
@@ -981,13 +1058,19 @@ class Instaloader:
                     self.download_storyitem(item, highlight_target)
 
     @contextmanager
-    def _post_media_mode(self, post_filter):
+    def _post_media_mode(self, post_filter, archive):
         previous = self.context.use_grid_media
+        previous_lookup = self.context.archived_post_date
+        if archive is not None and archive.link_only:
+            self.context.archived_post_date = lambda code: archive.codes(Post(self.context, {'shortcode': code})).get(code)
+        else:
+            self.context.archived_post_date = None
         self.context.use_grid_media = self.context.collect_grid_media and post_filter is None and not self.save_metadata
         try:
             yield
         finally:
             self.context.use_grid_media = previous
+            self.context.archived_post_date = previous_lookup
 
     def posts_download_loop(self,
                             posts: Iterator[Post],
@@ -1030,7 +1113,8 @@ class Instaloader:
             sanitized_target = _PostPathFormatter.sanitize_path(target, self.sanitize_paths)
         if takewhile is None:
             takewhile = lambda _: True
-        with self._post_media_mode(post_filter), resumable_iteration(
+        archive = _LocalPosts(self, target) if fast_update else None
+        with self._post_media_mode(post_filter, archive), resumable_iteration(
                 context=self.context,
                 iterator=posts,
                 load=load_structure_from_file,
@@ -1054,6 +1138,9 @@ class Instaloader:
                                      end="", flush=True)
                 else:
                     self.context.log("[{:3d}] ".format(number), end="", flush=True)
+                if archive is not None and post.shortcode in archive.codes(post):
+                    self.context.log(f'{post} already archived')
+                    continue
                 if post_filter is not None:
                     try:
                         if not post_filter(post):
@@ -1066,6 +1153,8 @@ class Instaloader:
                     while True:
                         try:
                             self.download_post(post, target=target)
+                            if archive is not None:
+                                archive.codes(post)[post.shortcode] = post.date_local.timestamp()
                             break
                         except PostChangedException:
                             continue
@@ -1088,7 +1177,7 @@ class Instaloader:
                                        post_filter=lambda post: post.viewer_has_liked)
 
         :param max_count: Maximum count of pictures to download
-        :param fast_update: Compatibility flag; existing media files are skipped without stopping iteration.
+        :param fast_update: Skip locally archived posts by shortcode without stopping iteration.
         :param post_filter: function(post), which returns True if given picture should be downloaded
         :raises LoginRequiredException: If called without being logged in.
         """
@@ -1101,7 +1190,7 @@ class Instaloader:
         """Download user's saved pictures.
 
         :param max_count: Maximum count of pictures to download
-        :param fast_update: Compatibility flag; existing media files are skipped without stopping iteration.
+        :param fast_update: Skip locally archived posts by shortcode without stopping iteration.
         :param post_filter: function(post), which returns True if given picture should be downloaded
         :raises LoginRequiredException: If called without being logged in.
         """
@@ -1132,7 +1221,7 @@ class Instaloader:
         :param location: Location to download, as Instagram numerical ID
         :param max_count: Maximum count of pictures to download
         :param post_filter: function(post), which returns True if given picture should be downloaded
-        :param fast_update: Compatibility flag; existing media files are skipped without stopping iteration.
+        :param fast_update: Skip locally archived posts by shortcode without stopping iteration.
         :raises LoginRequiredException: If called without being logged in.
 
         .. versionadded:: 4.2
@@ -1172,7 +1261,7 @@ class Instaloader:
         :param hashtag: Hashtag to download, as instance of :class:`Hashtag`, or string without leading '#'
         :param max_count: Maximum count of pictures to download
         :param post_filter: function(post), which returns True if given picture should be downloaded
-        :param fast_update: Compatibility flag; existing media files are skipped without stopping iteration.
+        :param fast_update: Skip locally archived posts by shortcode without stopping iteration.
         :param profile_pic: not :option:`--no-profile-pic`.
         :param posts: not :option:`--no-posts`.
 
@@ -1317,14 +1406,7 @@ class Instaloader:
             if not path.name.endswith(('.json', '.json.xz')) or not path.is_file():
                 continue
             try:
-                with (lzma.open(path, 'rb') if path.suffix == '.xz' else path.open('rb')) as source:
-                    raw = source.read(4 * 1024 * 1024 + 1)
-                if len(raw) > 4 * 1024 * 1024:
-                    continue
-                data = json.loads(raw)
-                if data['instaloader']['node_type'] != 'Post':
-                    continue
-                node = data['node']
+                node = _read_post_node(path)
                 user = node.get('owner') or node.get('user')
                 code = node.get('shortcode') or node.get('code')
                 if (isinstance(user, dict) and str(user.get('pk') or user.get('id')) == str(profile_id)
@@ -1564,6 +1646,8 @@ class Instaloader:
                 except BadCredentialsException as err:
                     print(err, file=sys.stderr)
                     password = None
+        except BrowserVerificationRequiredException:
+            self.finish_browser_login()
         except TwoFactorAuthRequiredException:
             while True:
                 try:

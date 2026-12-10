@@ -1,0 +1,22 @@
+officals = [
+    20311520,     # SpaceX (@spacex)
+    45374573700,  # OpenAI (@openai)
+]
+
+stars = [
+    28943446,     # Marques Brownlee (@mkbhd)
+]
+
+[tasks.following]
+login = "your_username"
+sections = ["posts", "reels"]
+following = true
+exclude_ids = ["officals", "stars"]
+include = ["nasa"]
+dirname_pattern = ".download/{target}"
+
+[tasks.selected]
+login = "your_username"
+sections = ["stories", "highlights"]
+include = ["nasa", "natgeo"]
+dirname_pattern = ".download/{target}"

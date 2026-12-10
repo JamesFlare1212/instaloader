@@ -1,7 +1,8 @@
 import unittest
 from unittest.mock import patch
 
-from instaloader.instaloadercontext import InstaloaderContext
+from instaloader.exceptions import RateLimited
+from instaloader.instaloadercontext import InstaloaderContext, _retry_after
 
 
 class PageSpacingTest(unittest.TestCase):
@@ -55,3 +56,17 @@ class PageSpacingTest(unittest.TestCase):
         self.ctx.browser_page('/third/')
         self.ctx.browser_page('/fourth/')
         self.assertEqual(self.starts, [100, 102, 106, 108, 110])
+
+    def test_rate_limit_waits_are_bounded_and_respect_server_hint(self):
+        self.ctx.sleep = False
+        self.ctx.retry_429 = True
+        rate_limit = RateLimited('https://www.instagram.com/one', '5', additional=[
+            ('https://www.instagram.com/two', 'Fri, 01 Jan 2027 00:15:00 GMT', 'Fri, 01 Jan 2027 00:00:00 GMT')])
+        self.assertEqual(_retry_after('invalid', None), 0)
+        self.assertEqual(_retry_after('15', None), 15)
+        with patch.object(self.ctx, 'error'), patch.object(self.ctx._transport, 'visit', side_effect=[
+                rate_limit, *[RateLimited(rate_limit.url) for _ in range(5)]]) as visit:
+            with self.assertRaises(RateLimited):
+                self.ctx.browser_page('/limited/')
+        self.assertEqual(visit.call_count, 6)
+        self.assertEqual(self.now - 100, 900 + 600 + 1200 + 2400 + 3600)

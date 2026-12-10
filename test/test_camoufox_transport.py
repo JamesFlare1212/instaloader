@@ -7,19 +7,22 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import pickle
+from contextlib import chdir
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 import requests
 from playwright.sync_api import BrowserContext
 
-from instaloader import (AbortDownloadException, BadResponseException, Instaloader, InvalidArgumentException,
-                         Hashtag, LoginException, LoginRequiredException, Post, PrivateProfileNotFollowedException,
-                         Profile, TopSearchResults, TwoFactorAuthRequiredException)
+from instaloader import (AbortDownloadException, BadResponseException, BrowserVerificationRequiredException,
+                         Instaloader, InvalidArgumentException, Hashtag, LoginException, LoginRequiredException,
+                         Post, PrivateProfileNotFollowedException,
+                         Profile, TopSearchResults, TwoFactorAuthRequiredException, load_structure_from_file)
 from instaloader.__main__ import _main, get_cookies_from_instagram
 from instaloader.camoufoxtransport import _cookies
 from instaloader.lateststamps import LatestStamps
+from instaloader.requestlog import RequestLog
 
 
 MEDIA = bytes(range(256)) * 8193
@@ -43,9 +46,19 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.server.posts.append(self.path)
+        if self.path == '/api/graphql':
+            if self.headers.get('x-fb-friendly-name') == 'useCDSWebLoginMutation':
+                pending = self.server.async_submit == 'web-login-verification'
+                headers = [] if pending else [('Set-Cookie', 'sessionid=fixture; Path=/; HttpOnly')]
+                self.reply(b'{"data":{"login_result":{"ok":true}}}', 'application/json', headers=headers)
+            else:
+                self.reply(b'{"data":{"other":{"ok":true}}}', 'application/json')
+            return
         if self.path == self.server.async_submit:
             time.sleep(1.1)
             self.reply(b'Restricted', status=429); return
+        if self.path == '/auth_platform/codeentry/':
+            self.reply(b'{"result":"ok"}', 'application/json', headers=[('Set-Cookie', 'sessionid=fixture; Path=/')]); return
         if self.path == '/incidental':
             self.reply(b'OK'); return
         if self.path == '/form-login' and self.server.async_submit == 'rejected':
@@ -75,13 +88,23 @@ class Fixture(BaseHTTPRequestHandler):
         origin = f'http://127.0.0.1:{self.server.server_port}'
         image = {'image_versions2': {'candidates': [{'url': origin + '/asset.jpg'}]}}
         video = {**image, 'media_type': 2, 'video_versions': [{'url': origin + '/asset.mp4'}]}
-        item = {**video, 'pk': '23', 'taken_at': 1700000000, 'user': USER}
+        item = {**video, 'pk': '23', 'taken_at': 1700000000, 'expiring_at': 1700086400,
+                'caption': {'text': 'Story caption'}, 'user': USER}
         post = {**image, 'code': 'POST', 'pk': '33', 'taken_at': 1700000000, 'user': USER,
                 'media_type': 8, 'carousel_media_count': 2, 'carousel_media': [image, video],
                 'caption': {'text': 'example'}}
         group = {'id': '7', 'user': USER, 'items': [item]}
         records = []
         html = ''
+        if path in self.server.limited:
+            codes = self.server.limited[path]
+            if codes:
+                code, headers = codes.pop(0)
+                self.reply(b'Restricted', status=code, headers=headers); return
+        if path == '/rate-view/':
+            self.reply(b'<script>fetch("/ajax/bulk-route-definitions/?secret=drop");</script>'); return
+        if path == '/ajax/bulk-route-definitions/':
+            self.reply(b'{}', 'application/json'); return
         if path in self.server.restricted_paths:
             self.reply(b'Restricted', status=429); return
         if path == '/editor-validation':
@@ -113,7 +136,30 @@ class Fixture(BaseHTTPRequestHandler):
                 self.reply(b'', status=302, headers=[('Location', '/accounts/login/')]); return
             headers = [('Set-Cookie', 'sessionid=rotated; Path=/; HttpOnly')] if self.server.rotate else []
             self.reply(b'<nav><a href="/fixture/">Profile</a></nav><main></main>', headers=headers); return
+        elif path == '/auth_platform/':
+            self.reply(b'', status=302, headers=[('Location', '/auth_platform/codeentry/')]); return
+        elif path == '/auth_platform/codeentry/':
+            self.reply(b'''<label>Verification code <input type="text"></label>
+                <button onclick="fetch(location.pathname, {method:'POST'}).then(() => location.assign('/accounts/onetap/'))">
+                Confirm</button>'''); return
+        elif path == '/accounts/onetap/':
+            self.reply(f'<iframe src="http://localhost:{self.server.server_port}/offsite-frame"></iframe>'.encode()); return
         elif path == '/accounts/login/':
+            if self.server.async_submit in ('web-login', 'web-login-verification'):
+                html = b'''<form method="post" action="/accounts/login/">
+                    <input name="email"><input name="pass" type="password">
+                    <div role="button" aria-label="Log In" aria-disabled="true">Log in</div>
+                    <div role="button">Log in with Facebook</div><input type="submit" hidden></form>
+                    <script>const form = document.forms[0], button = document.querySelector('[aria-label]');
+                    form.oninput = () => button.setAttribute('aria-disabled', !(form.email.value && form.pass.value));
+                    button.onclick = async () => {
+                        await fetch('/api/graphql', {method: 'POST', headers: {'x-fb-friendly-name': 'Unrelated'}});
+                        await fetch('/api/graphql', {method: 'POST', headers: {'x-fb-friendly-name': 'useCDSWebLoginMutation'}});
+                        VERIFY
+                    };</script>'''
+                redirect = (b'location.assign("/auth_platform/");'
+                            if self.server.async_submit == 'web-login-verification' else b'')
+                self.reply(html.replace(b'VERIFY', redirect)); return
             action = origin.replace('127.0.0.1', 'localhost') + '/offsite' if self.server.offsite_form else '/form-login'
             html = f'<form action="{action}" method="post"><input name="username"><input name="password" type="password"><button>Log in</button></form>'
             if self.server.async_submit in ('success', 'default-override', 'unrelated'):
@@ -209,11 +255,8 @@ class Fixture(BaseHTTPRequestHandler):
                     '<a href="/p/POST/">Post</a><a href="/stories/highlights/42/">Fixture</a>'
                     '<a href="#" onclick="event.preventDefault();document.querySelector(\'dialog\').showModal()">'
                     '238 following</a>'
-                    '<dialog><a href="/demo/">Demo</a></dialog>')
-        elif path == '/demo/following/':
-            html = '<a href="/unrelated/">Recommendation</a>'
-        elif path == '/demo/followers/':
-            html = '<a href="/unrelated/">Recommendation</a><div role="dialog"><a href="/demo/">Demo</a></div>'
+                    '<button onclick="document.querySelector(\'dialog\').showModal()">1 follower</button>'
+                    '<a href="/unrelated/">Recommendation</a><dialog><a href="/demo/">Demo</a></dialog>')
         elif path.startswith('/explore/search/keyword/'):
             records = [{'users': [{'user': USER}], 'hashtags': [], 'places': []}]
         elif path in ('/explore/tags/demo/', '/explore/locations/7/', '/fixture/saved/all-posts/', '/demo/tagged/', '/'):
@@ -234,6 +277,16 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply(json.dumps([post, dict(post, code='OTHER', user={'username': 'other'})]).encode(), 'application/json'); return
         elif path == '/reel/REEL/':
             records = [{**item, 'code': 'REEL'}]
+        elif path in ('/stories/inactive/', '/stories/active/'):
+            self.reply(b'', status=302, headers=[('Location', '/')]); return
+        elif path in ('/inactive/', '/active/'):
+            name = path.strip('/')
+            records = [dict(USER, username=name, latest_reel_media=int(name == 'active'), media_count=0)]
+        elif path == '/inactive/tagged/':
+            records = [dict(USER, username='inactive', media_count=9)]
+            html = '<h1>No Photos</h1>'
+        elif path == '/active/tagged/':
+            records = [dict(USER, username='active', media_count=0, edge_user_to_photos_of_you={'count': 2})]
         elif path == '/stories/empty/':
             html = 'No story data.'
         elif path == '/stories/demo/':
@@ -284,6 +337,7 @@ class BrowserPagesTest(unittest.TestCase):
         self.server.async_submit = None
         self.server.post_redirects = {}
         self.server.restricted_paths = set()
+        self.server.limited = {}
         cookie = requests.cookies.create_cookie('sessionid', 'fixture', domain='127.0.0.1')
         cookie.domain_specified = False
         self.ctx._session.cookies.set_cookie(cookie)
@@ -293,15 +347,66 @@ class BrowserPagesTest(unittest.TestCase):
                   patch.object(requests.adapters.HTTPAdapter, 'send', side_effect=AssertionError('Python network'))):
             p.start(); self.addCleanup(p.stop)
 
+    def test_background_429_cools_down_and_resumes_with_request_log(self):
+        path = '/ajax/bulk-route-definitions/'
+        self.server.limited[path] = [(429, [('Retry-After', '420')]), (429, [])]
+        logfile = self.root / 'requests.jsonl'
+        log = self.ctx._transport.request_log = RequestLog(logfile)
+        self.ctx.retry_429 = True
+        try:
+            with (chdir(self.root), patch('instaloader.instaloadercontext.time', wraps=time) as clock):
+                clock.sleep.return_value = None
+                self.ctx.browser_page('/rate-view/')
+            self.assertEqual([call.args for call in clock.sleep.call_args_list], [(420,), (600,)])
+            events = [json.loads(line) for line in logfile.read_text().splitlines()]
+            self.assertEqual([e['status'] for e in events if e['event'] == 'response' and e['url'].endswith(path)],
+                             [429, 429, 200])
+            self.assertEqual([e['seconds'] for e in events if e['event'] == 'cooldown'], [420, 600])
+            self.assertIn('operation_resumed', [e['event'] for e in events])
+            self.assertNotIn('secret=drop', logfile.read_text())
+        finally:
+            self.ctx._transport.request_log = None
+            self.loader.close()
+            log.close()
+
+    def test_retry_429_only_for_temporary_responses(self):
+        self.ctx.retry_429 = True
+        path = '/ajax/bulk-route-definitions/'
+        with chdir(self.root), patch('instaloader.instaloadercontext.time', wraps=time) as clock:
+            clock.sleep.return_value = None
+            self.server.limited[path] = [(403, [])]
+            with self.assertRaisesRegex(AbortDownloadException, 'HTTP 403'):
+                self.ctx.browser_page('/rate-view/')
+            self.ctx.fatal_status_codes = [429]
+            self.server.limited[path] = [(429, [])]
+            with self.assertRaisesRegex(AbortDownloadException, 'HTTP 429'):
+                self.ctx.browser_page('/rate-view/')
+            clock.sleep.assert_not_called()
+
+    def test_media_and_session_check_resume_after_429(self):
+        self.ctx.retry_429 = True
+        self.server.limited = {'/accounts/edit/': [(429, [])], '/asset.jpg': [(429, [])]}
+        with chdir(self.root), patch('instaloader.instaloadercontext.time', wraps=time) as clock:
+            clock.sleep.return_value = None
+            self.assertEqual(self.loader.test_login(), 'fixture')
+            with self.ctx.get_raw(self.origin + '/asset.jpg') as asset:
+                self.assertEqual(asset.raw.read(), MEDIA)
+            self.assertEqual([call.args for call in clock.sleep.call_args_list], [(300,), (300,)])
+
     def test_original_archive_from_pages(self):
         rc = _main(self.loader, ['demo'], download_stories=True, download_highlights=True, download_reels=True,
                    sessionfile=str(self.root / 'session'))
         self.assertEqual(rc.value, 0)
         self.assertEqual(self.ctx.error_log, [])
         out = self.root / 'demo'
-        for filename in ('POST_1.jpg', 'POST_2.jpg', 'POST_2.mp4', 'REEL.jpg', 'REEL.mp4', 'X.jpg', 'X.mp4',
+        for filename in ('POST_1.jpg', 'POST_2.jpg', 'POST_2.mp4', 'REEL.jpg', 'REEL.mp4', '：stories/X.jpg', '：stories/X.mp4',
                          'Trip/X.jpg', 'Trip/X.mp4'):
             self.assertEqual((out / filename).read_bytes(), MEDIA, filename)
+        story = load_structure_from_file(self.ctx, str(out / '：stories/X.json.xz'))
+        self.ctx.profile_id_cache.clear()
+        self.assertEqual((story.owner_username, story.owner_id), ('demo', 7))
+        self.assertEqual(story.expiring_utc.isoformat(), '2023-11-15T22:13:20')
+        self.assertEqual(story.caption, 'Story caption')
         self.assertTrue((out/'POST.json.xz').is_file())
         self.assertEqual((out/'POST.txt').read_text().strip(), 'example')
         self.assertTrue(list((out/'Trip').glob('*cover*.jpg')))
@@ -387,14 +492,31 @@ class BrowserPagesTest(unittest.TestCase):
             self.ctx.profile_id_cache[pk] = Profile(self.ctx, {'id': str(pk), 'username': name})
         self.assertEqual([story.owner_username for story in self.loader.get_stories([8, 9, 7])], ['demo'])
         self.assertTrue(any('HTTP 404' in msg for msg in self.ctx.error_log))
-        self.assertTrue(any('availability unknown' in msg for msg in self.ctx.error_log))
+        self.assertTrue(any('Incomplete story scan for empty' in msg for msg in self.ctx.error_log))
         self.server.restricted_paths.add('/stories/gone/')
         self.server.seen.clear()
         with self.assertRaises(AbortDownloadException):
             list(self.loader.get_stories([8, 7]))
         self.assertNotIn('/stories/demo/', [p for p, _ in self.server.seen])
 
-    def test_fast_update_fills_missing_media_on_later_page(self):
+    def test_empty_evidence_is_specific_to_account_and_section(self):
+        for name in ('inactive', 'active'):
+            profile = Profile(self.ctx, {'id': '7', 'username': name})
+            self.ctx.profile_id_cache[7] = profile
+            self.assertEqual(list(self.loader.get_stories([7])), [])
+            if name == 'inactive':
+                self.assertFalse(self.ctx.error_log)
+                with patch.object(self.ctx, 'log') as log:
+                    self.assertEqual(list(profile.get_posts()), [])
+                    self.assertEqual(list(profile.get_tagged_posts()), [])
+                    log.assert_any_call('Posts empty on /inactive/: collection count = 0.')
+                    log.assert_any_call('Tagged empty on /inactive/tagged/: page heading "No Photos".')
+            else:
+                self.assertTrue(any('profile reports an active reel' in msg for msg in self.ctx.error_log))
+                with self.assertRaisesRegex(BadResponseException, r'count\(s\) \[2\]'):
+                    list(profile.get_tagged_posts())
+
+    def test_fast_update_skips_archived_shortcode_and_continues_to_later_page(self):
         profile = Profile.from_username(self.ctx, 'lazy')
         target = self.root / 'lazy'
         target.mkdir(exist_ok=True)
@@ -402,11 +524,21 @@ class BrowserPagesTest(unittest.TestCase):
             for suffix in ('_1.jpg', '_2.jpg', '_2.mp4'):
                 if (i, suffix) != (4, '_2.mp4'):
                     (target / f'L{i}{suffix}').touch()
+        for i in range(4):
+            node = {'code': f'L{i}', 'taken_at_timestamp': 1700000000}
+            (target / f'unrelated-name-{i}.json').write_text(json.dumps({'instaloader': {'node_type': 'Post'}, 'node': node}))
+        (target / 'L0_1.jpg').unlink()
         self.loader.posts_download_loop(profile.get_posts(), 'lazy', True, possibly_pinned=3)
+        self.assertNotIn('/p/L0/', [p for p, _ in self.server.seen])
+        self.assertFalse((target / 'L0_1.jpg').exists())
         self.assertIn('/more-links', [p for p, _ in self.server.seen])
         self.assertEqual([p for p, _ in self.server.seen if p.startswith('/asset.')], ['/asset.mp4'])
         self.assertEqual((target / 'L4_2.mp4').read_bytes(), MEDIA)
-        self.assertTrue((target / 'L0.json.xz').is_file())
+        self.assertFalse((target / 'L0.json.xz').exists())
+        self.server.seen.clear()
+        self.loader.posts_download_loop(profile.get_posts(), 'lazy', max_count=1)
+        self.assertEqual([p for p, _ in self.server.seen if p.startswith('/asset.')], ['/asset.jpg'])
+        self.assertEqual((target / 'L0_1.jpg').read_bytes(), MEDIA)
 
     def test_takewhile_stops_before_scroll_and_resume_finds_later_links(self):
         profile = Profile.from_username(self.ctx, 'lazy')
@@ -536,12 +668,34 @@ class BrowserPagesTest(unittest.TestCase):
             self.assertFalse({'referer', 'x-private', 'authorization'} & names)
             self.assertFalse(any('/.instaloader-' in value for value in h.values()))
 
+    def test_editor_login_subframe_failure_is_not_main_document_failure(self):
+        from instaloader.camoufoxtransport import _AccountGuard, _PROFILE_EDITOR
+        for main, credential_entry, failure, blocked in ((False, False, 'SEC_ERROR_UNKNOWN', False),
+                                                        (True, False, 'SEC_ERROR_UNKNOWN', True),
+                                                        (False, True, 'SEC_ERROR_UNKNOWN', True),
+                                                        (False, False, 'NS_ERROR_NET_TIMEOUT', True)):
+            with self.subTest(main=main, credential_entry=credential_entry, failure=failure):
+                page = Mock(url=_PROFILE_EDITOR)
+                guard = _AccountGuard(page, credential_entry=credential_entry)
+                req = Mock(url=self.origin + '/accounts/login/', resource_type='document', method='GET',
+                           frame=page.main_frame if main else Mock(), failure=failure)
+                guard.inflight.add(req)
+                guard.failed(req)
+                self.assertEqual(guard.blocked is not None, blocked)
+                self.assertNotIn(req, guard.inflight)
+
     def test_restricted_editor_and_untrusted_login_form(self):
         cookie = requests.cookies.create_cookie('sessionid', 'restricted', domain='127.0.0.1')
         cookie.domain_specified = False
         self.ctx._session.cookies.set_cookie(cookie)
-        with self.assertRaises(LoginException):
+        with chdir(self.root), self.assertRaisesRegex(LoginException, 'HTTP 429') as error:
             self.loader.test_login()
+        log, = self.root.glob('.instaloader-diagnostics/*/abort.json')
+        self.assertIn(str(log.parent), str(error.exception))
+        record = json.loads(log.read_text(encoding='utf-8'))
+        self.assertEqual(record['event']['status'], 429)
+        self.assertEqual(record['event']['url'], self.origin + '/accounts/edit/')
+        self.assertTrue(log.with_name('page.png').read_bytes().startswith(b'\x89PNG'))
         self.server.offsite_form = True
         with self.assertRaises(LoginException):
             self.loader.login('demo', 'fixture-only')
@@ -692,6 +846,9 @@ class BrowserPagesTest(unittest.TestCase):
                 if name in ('noclips', 'notab'):
                     self.assertEqual(list(p.get_reels()), [])
                     self.assertNotIn(f'/{name}/reels/', [path for path, _ in self.server.seen])
+                elif name == 'conflict':
+                    self.assertEqual(list(p.get_reels()), [])
+                    self.assertIn(f'/{name}/reels/', [path for path, _ in self.server.seen])
                 else:
                     with self.assertRaises(BadResponseException):
                         next(p.get_reels())
@@ -703,6 +860,7 @@ class BrowserPagesTest(unittest.TestCase):
         p = Profile.from_username(self.ctx, 'demo')
         self.assertEqual([u.username for u in p.get_followers()], ['demo'])
         self.assertEqual([u.username for u in p.get_followees()], ['demo'])
+        self.assertNotIn('/demo/followers/', [path for path, _ in self.server.seen])
         self.assertEqual([post.shortcode for post in p.get_tagged_posts()], ['POST'])
         tag = Hashtag.from_name(self.ctx, 'demo')
         self.assertEqual([post.shortcode for post in tag.get_posts_resumable()], ['POST'])
@@ -722,6 +880,29 @@ class BrowserPagesTest(unittest.TestCase):
         with self.assertRaisesRegex(LoginException, 'destination'):
             self.loader.login('fixture', 'fixture-only')
         self.assertEqual(self.server.posts, [])
+
+    def test_current_web_login_form_matches_only_its_submission(self):
+        self.server.async_submit = 'web-login'
+        self.loader.login('fixture', 'fixture-only')
+        self.assertEqual(self.server.posts, ['/api/graphql', '/api/graphql'])
+        self.assertEqual(self.ctx.username, 'fixture')
+        self.assertEqual(self.loader.save_session()['sessionid'], 'fixture')
+
+    def test_current_web_login_waits_for_browser_verification(self):
+        self.server.async_submit = 'web-login-verification'
+        transport = self.ctx._transport
+        transport.headless = False
+        with self.assertRaises(BrowserVerificationRequiredException):
+            self.loader.login('fixture', 'fixture-only')
+        self.assertEqual(self.server.posts, ['/api/graphql', '/api/graphql'])
+        transport._worker.submit(lambda: transport._login_guard.page.get_by_role('button', name='Confirm').click()).result()
+        self.ctx.quiet = False
+        self.loader.finish_browser_login(timeout=10)
+        self.assertEqual(self.ctx.username, 'fixture')
+        paths = [path for path, _ in self.server.seen]
+        self.assertIn('/accounts/onetap/', paths)
+        self.assertNotIn('/offsite-frame', paths)
+        self.assertEqual(self.server.posts, ['/api/graphql', '/api/graphql', '/auth_platform/codeentry/'])
 
     def test_browser_login_forms(self):
         with self.assertRaises(TwoFactorAuthRequiredException):

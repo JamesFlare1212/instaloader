@@ -80,7 +80,7 @@ class StoryTrayTest(unittest.TestCase):
     def test_unknown_is_not_empty(self):
         self.home('<article><a href="/stories/suggestion/">suggestion</a></article>'
                   '<div role="button" aria-label="Story by random, seen">random</div>', [{'tray': []}])
-        with self.assertRaisesRegex(BadResponseException, 'unknown'):
+        with self.assertRaisesRegex(BadResponseException, 'Incomplete home story scan'):
             list(self.loader.get_stories())
         self.home('<section aria-label="Stories"></section>', [{TRAY: {'tray': []}}])
         self.assertEqual(list(self.loader.get_stories()), [])
