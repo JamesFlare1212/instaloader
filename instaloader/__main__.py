@@ -23,7 +23,7 @@ from .lateststamps import LatestStamps
 from .requestlog import RequestLog
 from .scanconfig import ScanTask, load_scan_tasks
 try:
-    import browser_cookie3
+    import browser_cookie3  # type: ignore[import-not-found,import-untyped]
     bc3_library = True
 except ImportError:
     bc3_library = False
@@ -82,7 +82,7 @@ def filterstr_to_filterfunc(filter_str: str, item_type: type):
                               filename=input_filename, mode='eval')
 
     def filterfunc(item) -> bool:
-        return bool(eval(compiled_filter, {'item': item, 'datetime': datetime.datetime}))
+        return bool(eval(compiled_filter, {'item': item, 'datetime': datetime.datetime}))  # pylint: disable=eval-used
 
     return filterfunc
 

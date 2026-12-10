@@ -70,11 +70,13 @@
 
 ## 数量、筛选和增量更新
 
+帖子和 Story 的筛选器会执行 Python 表达式，不是沙箱；只运行可信的表达式。
+
 | 参数 | 用法 |
 | --- | --- |
 | `-c N`、`--count N` | 对每个话题、地点、`:feed` 或 `:saved` 最多尝试前 N 条帖子。按筛选前的序号计，不保证得到 N 个文件；不限制普通主页。 |
 | `--post-filter 表达式`、`--only-if 表达式` | 下载列表中使 Python 表达式为真的帖子；变量名对应 `Post` 属性。例如 `--post-filter "is_video and date_utc >= datetime(2025, 1, 1)"`。也适用于 Post JSON 目标，但直接指定短码不会筛选。 |
-| `--storyitem-filter 表达式` | 按 `StoryItem` 属性筛选 Story 或精选中的条目，例如 `--storyitem-filter "is_video"`。筛选表达式只使用自己信任的输入。 |
+| `--storyitem-filter 表达式` | 按 `StoryItem` 属性筛选 Story 或精选中的条目，例如 `--storyitem-filter "is_video"`。 |
 | `-F`、`--fast-update` | 按 shortcode 跳过本地已归档的整帖，继续扫描后续帖子，不检查帖内缺项。不加此选项时按文件补缺；所有模式都跳过已有媒体文件。 |
 | `--latest-stamps [文件]` | 按主页保存最近下载时间，用于下次增量更新，即使媒体目录已移走。省略文件名时使用配置目录的 `latest-stamps.ini`。为免把用户名当文件名，写 `python run.py nasa --latest-stamps` 或 `python run.py --latest-stamps=.download/stamps.ini nasa`。 |
 

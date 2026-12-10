@@ -1733,11 +1733,7 @@ def load_structure_from_file(context: InstaloaderContext, filename: str) -> Json
     :param context: :attr:`Instaloader.context` linked to the new object, used for additional queries if necessary.
     :param filename: Filename, ends in '.json' or '.json.xz'
     """
-    compressed = filename.endswith('.xz')
-    if compressed:
-        fp = lzma.open(filename, 'rt')
-    else:
-        fp = open(filename, 'rt')
-    json_structure = json.load(fp)
-    fp.close()
+    open_file = lzma.open if filename.endswith('.xz') else open
+    with open_file(filename, 'rt') as fp:
+        json_structure = json.load(fp)
     return load_structure(context, json_structure)

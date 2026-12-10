@@ -17,7 +17,7 @@ def request_address(url):
 
 class RequestLog:
     def __init__(self, path):
-        self.file = Path(path).open('x', encoding='utf-8', buffering=1)
+        self.file = Path(path).open('x', encoding='utf-8', buffering=1)  # pylint: disable=consider-using-with
         self.sequence = 0
 
     def close(self):

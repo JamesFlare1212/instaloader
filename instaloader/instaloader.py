@@ -825,15 +825,19 @@ class Instaloader:
                             suffix = None
                         video_url = sidecar_node.video_url
                         if self.download_pictures and (video_url is None or self.download_video_thumbnails):
-                            sidecar_filename = self.__prepare_filename(filename_template,
-                                                                       lambda: sidecar_node.display_url)
+                            sidecar_filename = self.__prepare_filename(
+                                filename_template,
+                                lambda: sidecar_node.display_url,  # pylint: disable=cell-var-from-loop
+                            )
                             base = f'{sidecar_filename}_{suffix}' if suffix else sidecar_filename
                             downloaded &= (not media_exists(base + '.jpg') and
                                            self.download_pic(filename=sidecar_filename, url=sidecar_node.display_url,
                                                              mtime=post.date_local, filename_suffix=suffix))
                         if video_url is not None and self.download_videos:
-                            sidecar_filename = self.__prepare_filename(filename_template,
-                                                                       lambda: video_url)
+                            sidecar_filename = self.__prepare_filename(
+                                filename_template,
+                                lambda: video_url,  # pylint: disable=cell-var-from-loop
+                            )
                             base = f'{sidecar_filename}_{suffix}' if suffix else sidecar_filename
                             downloaded &= (not media_exists(base + '.mp4') and
                                            self.download_pic(filename=sidecar_filename, url=video_url,
@@ -945,6 +949,7 @@ class Instaloader:
             self.context.log(msg)
             totalcount = user_story.itemcount
             count = 1
+            scraped_timestamp = None
             if latest_stamps is not None:
                 last_scraped = latest_stamps.get_last_story_timestamp(name)
                 scraped_timestamp = datetime.now().astimezone()
@@ -960,7 +965,8 @@ class Instaloader:
                 count += 1
                 with self.context.error_catcher('Download story from user {}'.format(name)):
                     self.download_storyitem(item, target)
-            if latest_stamps is not None and len(self.context.error_log) == errors_before:
+            if (latest_stamps is not None and scraped_timestamp is not None
+                    and len(self.context.error_log) == errors_before):
                 latest_stamps.set_last_story_timestamp(name, scraped_timestamp)
 
     def download_storyitem(self, item: StoryItem, target: Union[str, Path]) -> bool:
@@ -1598,7 +1604,7 @@ class Instaloader:
                     posts_takewhile: Optional[Callable[[Post], bool]] = None
                     if latest_stamps is not None:
                         last_scraped = latest_stamps.get_last_post_timestamp(profile_name)
-                        posts_takewhile = lambda p: p.date_local > last_scraped
+                        posts_takewhile = lambda p: p.date_local > last_scraped  # pylint: disable=cell-var-from-loop
                     errors_before = len(self.context.error_log)
                     posts_to_download = profile.get_posts()
                     self.posts_download_loop(posts_to_download, profile_name, fast_update, post_filter,
