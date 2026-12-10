@@ -3,17 +3,15 @@ import lzma
 import re
 from base64 import b64decode, b64encode
 from contextlib import suppress
-from datetime import datetime
-from itertools import islice
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Union
 from unicodedata import normalize
 
-from . import __version__
+from . import __version__, browserpages
 from .exceptions import *
 from .instaloadercontext import InstaloaderContext
 from .nodeiterator import FrozenNodeIterator, NodeIterator
-from .sectioniterator import SectionIterator
 
 
 class PostSidecarNode(NamedTuple):
@@ -82,7 +80,7 @@ class PostComment:
     @property
     def created_at_utc(self) -> datetime:
         """ :class:`~datetime.datetime` when comment was created (UTC). """
-        return datetime.utcfromtimestamp(self._node['created_at'])
+        return datetime.fromtimestamp(self._node['created_at'], timezone.utc).replace(tzinfo=None)
 
     @property
     def text(self):
@@ -110,21 +108,10 @@ class PostComment:
 
     @property
     def likes(self) -> Iterable['Profile']:
-        """
-        Iterate over all likes of a comment. A :class:`Profile` instance of each like is yielded.
-
-        .. versionadded:: 4.11
-        """
-        if self.likes_count != 0:
-            return NodeIterator(
-                self._context,
-                '5f0b1f6281e72053cbc07909c8d154ae',
-                lambda d: d['data']['comment']['edge_liked_by'],
-                lambda n: Profile(self._context, n),
-                {'comment_id': self.id},
-                'https://www.instagram.com/p/{0}/'.format(self._post.shortcode),
-            )
-        return []
+        if not self.likes_count:
+            return []
+        code = browserpages.segment(self._post.shortcode, browserpages.CODE)
+        return browserpages.people(self._context, f'/p/{code}/', panel=f'comment:{self.id}')
 
     def __repr__(self):
         return f'<PostComment {self.id} of {self._post.shortcode}>'
@@ -145,21 +132,33 @@ PostLocation.has_public_page.__doc__ = "Whether location has a public page."
 PostLocation.lat.__doc__ = "Latitude (:class:`float` or None)."
 PostLocation.lng.__doc__ = "Longitude (:class:`float` or None)."
 
-# This regular expression is by MiguelX413
 _hashtag_regex = re.compile(r"(?:#)((?:\w){1,150})")
 
-# This regular expression is modified from jStassen, adjusted to use Python's \w to
-# support Unicode and a word/beginning of string delimiter at the beginning to ensure
-# that no email addresses join the list of mentions.
-# http://blog.jstassen.com/2016/03/code-regex-for-instagram-username-and-hashtags/
 _mention_regex = re.compile(r"(?:^|\W|_)(?:@)(\w(?:(?:\w|(?:\.(?!\.))){0,28}(?:\w))?)", re.ASCII)
 
 
-def _optional_normalize(string: Optional[str]) -> Optional[str]:
-    if string is not None:
-        return normalize("NFC", string)
+def _observed_field(node, keys):
+    try:
+        for key in keys:
+            node = node[key]
+        return node
+    except (KeyError, TypeError) as err:
+        raise BadResponseException(f'Browser page did not expose {".".join(keys)}.') from err
+
+
+def _caption(node: Dict[str, Any]) -> Optional[str]:
+    if "edge_media_to_caption" in node and node["edge_media_to_caption"]["edges"]:
+        text = node["edge_media_to_caption"]["edges"][0]["node"]["text"]
     else:
-        return None
+        text = node.get('caption')
+        if isinstance(text, dict):
+            text = text.get('text')
+    return normalize("NFC", text) if text is not None else None
+
+
+def _printable_caption(caption: str) -> str:
+    text = ' '.join([s.replace('/', '\u2215') for s in caption.splitlines() if s]).strip()
+    return text[:30] + "\u2026" if len(text) > 31 else text
 
 
 class Post:
@@ -186,25 +185,36 @@ class Post:
     """
 
     def __init__(self, context: InstaloaderContext, node: Dict[str, Any],
-                 owner_profile: Optional['Profile'] = None):
+                 owner_profile: Optional['Profile'] = None, *, load_node: Optional[Callable[[], dict]] = None):
         assert 'shortcode' in node or 'code' in node
 
         self._context = context
-        self._node = node
+        self._summary = node
+        self._load_node = load_node
         self._owner_profile = owner_profile
         self._full_metadata_dict: Optional[Dict[str, Any]] = None
         self._location: Optional[PostLocation] = None
         self._iphone_struct_ = None
         if 'iphone_struct' in node:
-            # if loaded from JSON with load_structure_from_file()
             self._iphone_struct_ = node['iphone_struct']
 
+    @property
+    def _node(self) -> dict:
+        if self._load_node is not None:
+            self._summary = self._load_node()
+            self._full_metadata_dict = self._summary
+            self._iphone_struct_ = self._summary.get('iphone_struct')
+            self._load_node = None
+        return self._summary
+
     @classmethod
-    def from_shortcode(cls, context: InstaloaderContext, shortcode: str) -> "Post":
-        """Create a post object from a given shortcode"""
-        # pylint:disable=protected-access
+    def from_shortcode(cls, context: InstaloaderContext, shortcode: str, *, lazy: bool = False) -> "Post":
+        """Create a post by shortcode, optionally deferring the detail request until needed."""
         post = cls(context, {'shortcode': shortcode})
-        post._node = post._full_metadata
+        if lazy:
+            post._load_node = lambda: post._full_metadata
+        else:
+            post._summary = post._full_metadata
         return post
 
     @classmethod
@@ -259,26 +269,6 @@ class Post:
         return fake_node
 
     @staticmethod
-    def _fetch_play_count_from_clips(context: 'InstaloaderContext', user_id: str,
-                                     shortcode: str) -> Optional[int]:
-        """Fetch play_count for a reel via the clips connection endpoint as a fallback."""
-        try:
-            resp = context.doc_id_graphql_query(
-                "27234427476213202",
-                {"data": {"include_feed_video": True, "page_size": 12,
-                           "target_user_id": str(user_id)}},
-            )
-            edges = ((resp.get("data") or {})
-                     .get("xdt_api__v1__clips__user__connection_v2") or {})
-            for edge in edges.get("edges") or []:
-                media = (edge.get("node") or {}).get("media") or {}
-                if media.get("code") == shortcode:
-                    return media.get("play_count")
-        except (ConnectionException, BadResponseException):
-            pass
-        return None
-
-    @staticmethod
     def _normalize_post_data(media: Dict[str, Any]) -> Dict[str, Any]:
         """Normalize a Polaris media item to a legacy-compatible node, preserving the source structure."""
         media_types = {1: "GraphImage", 2: "GraphVideo", 8: "GraphSidecar"}
@@ -300,9 +290,9 @@ class Post:
             "full_name": media["user"].get("full_name", ""),
         }
         candidates = (media.get("image_versions2") or {}).get("candidates") or []
-        pic_json["display_url"] = candidates[0]["url"] if candidates else None
+        pic_json["display_url"] = browserpages.first_post_url(candidates)
         video_versions = media.get("video_versions") or []
-        pic_json["video_url"] = video_versions[0]["url"] if video_versions else None
+        pic_json["video_url"] = browserpages.first_post_url(video_versions)
         pic_json["video_duration"] = media.get("video_duration")
         pic_json["video_view_count"] = media.get("view_count")
         pic_json["video_play_count"] = media.get("play_count")
@@ -330,9 +320,9 @@ class Post:
                     "is_video": item_type == 2,
                 }
                 item_candidates = (item.get("image_versions2") or {}).get("candidates") or []
-                node["display_url"] = item_candidates[0]["url"] if item_candidates else ""
+                node["display_url"] = browserpages.first_post_url(item_candidates) or ""
                 item_videos = item.get("video_versions") or []
-                node["video_url"] = item_videos[0]["url"] if item_videos else None
+                node["video_url"] = browserpages.first_post_url(item_videos)
                 if item.get("accessibility_caption") is not None:
                     node["accessibility_caption"] = item["accessibility_caption"]
                 carousel_nodes.append({"node": node})
@@ -381,7 +371,7 @@ class Post:
     @property
     def shortcode(self) -> str:
         """Media shortcode. URL of the post is instagram.com/p/<shortcode>/."""
-        return self._node['shortcode'] if 'shortcode' in self._node else self._node['code']
+        return self._summary['shortcode'] if 'shortcode' in self._summary else self._summary['code']
 
     @property
     def mediaid(self) -> int:
@@ -408,24 +398,9 @@ class Post:
         return hash(self.shortcode)
 
     def _obtain_metadata(self):
-        if not self._full_metadata_dict:
-            resp = self._context.doc_id_graphql_query(
-                "27128499623469141",
-                {
-                    "shortcode": self.shortcode,
-                    "__relay_internal__pv__PolarisAIGMMediaWebLabelEnabledrelayprovider": False,
-                },
-                # As the logged-out web app does.
-                web_api=not self._context.is_logged_in,
-            )
-            web_info = (resp.get("data") or {}).get("xdt_api__v1__media__shortcode__web_info") or {}
-            items = web_info.get("items")
-            if not items:
-                raise BadResponseException("Fetching Post metadata failed.")
-            self._full_metadata_dict = Post._normalize_post_data(items[0])
-            if self.shortcode != self._full_metadata_dict['shortcode']:
-                self._node.update(self._full_metadata_dict)
-                raise PostChangedException
+        if self._full_metadata_dict is None:
+            code = browserpages.segment(self.shortcode, browserpages.CODE)
+            self._full_metadata_dict = browserpages.post_data(self._context, f'/p/{code}/', code)
 
     @property
     def _full_metadata(self) -> Dict[str, Any]:
@@ -435,13 +410,8 @@ class Post:
 
     @property
     def _iphone_struct(self) -> Dict[str, Any]:
-        if not self._context.iphone_support:
-            raise IPhoneSupportDisabledException("iPhone support is disabled.")
-        if not self._context.is_logged_in:
-            raise LoginRequiredException("Login required to access iPhone media info endpoint.")
-        if not self._iphone_struct_:
-            data = self._context.get_iphone_json(path='api/v1/media/{}/info/'.format(self.mediaid), params={})
-            self._iphone_struct_ = data['items'][0]
+        if self._iphone_struct_ is None:
+            raise IPhoneSupportDisabledException('No mobile requests in the browser backend.')
         return self._iphone_struct_
 
     def _field(self, *keys) -> Any:
@@ -464,10 +434,6 @@ class Post:
             if 'username' in self._node['owner']:
                 owner_struct = self._node['owner']
             else:
-                # Sometimes, the 'owner' structure does not contain the username, only the user's ID.  In that case,
-                # this call triggers downloading of the complete Post metadata struct, where the owner username
-                # is contained.
-                # Note that we cannot use Profile.from_id() here since that would lead us into a recursion.
                 owner_struct = self._full_metadata['owner']
             self._owner_profile = Profile(self._context, owner_struct)
         return self._owner_profile
@@ -480,9 +446,6 @@ class Post:
     @property
     def owner_id(self) -> int:
         """The ID of the Post's owner."""
-        # The ID may already be available, e.g. if the post instance was created
-        # from an `hashtag.get_posts()` iterator, so no need to make another
-        # http request.
         if 'owner' in self._node and 'id' in self._node['owner']:
             return self._node['owner']['id']
         else:
@@ -513,15 +476,7 @@ class Post:
 
     @property
     def url(self) -> str:
-        """URL of the picture / video thumbnail of the post"""
-        if self.typename == "GraphImage" and self._context.iphone_support and self._context.is_logged_in:
-            try:
-                orig_url = self._iphone_struct['image_versions2']['candidates'][0]['url']
-                url = re.sub(r'([?&])se=\d+&?', r'\1', orig_url).rstrip('&')
-                return url
-            except (InstaloaderException, KeyError, IndexError) as err:
-                self._context.error(f"Unable to fetch high quality image version of {self}: {err}")
-        return self._node["display_url"] if "display_url" in self._node else self._node["display_src"]
+        return self._node.get('display_url') or self._field('display_src')
 
     @property
     def typename(self) -> str:
@@ -542,9 +497,10 @@ class Post:
 
     def _get_timestamp_date_created(self) -> float:
         """Timestamp when the post was created"""
-        return (self._node["date"]
-                if "date" in self._node
-                else self._node["taken_at_timestamp"])
+        if 'date' in self._summary:
+            return self._summary['date']
+        node = self._node
+        return node['date'] if 'date' in node else node['taken_at_timestamp']
 
     def get_is_videos(self) -> List[bool]:
         """
@@ -558,44 +514,24 @@ class Post:
         return [self.is_video]
 
     def get_sidecar_nodes(self, start=0, end=-1) -> Iterator[PostSidecarNode]:
-        """
-        Sidecar nodes of a Post with typename==GraphSidecar.
-
-        .. versionchanged:: 4.6
-           Added parameters *start* and *end* to specify a slice of sidecar media.
-        """
         if self.typename == 'GraphSidecar':
             edges = self._field('edge_sidecar_to_children', 'edges')
-            if end < 0:
-                end = len(edges)-1
-            if start < 0:
-                start = len(edges)-1
-            if any(edge['node']['is_video'] and 'video_url' not in edge['node'] for edge in edges[start:(end+1)]):
-                # video_url is only present in full metadata, issue #558.
-                edges = self._full_metadata['edge_sidecar_to_children']['edges']
-            for idx, edge in enumerate(edges):
-                if start <= idx <= end:
-                    node = edge['node']
-                    is_video = node['is_video']
-                    display_url = node['display_url']
-                    if not is_video and self._context.iphone_support and self._context.is_logged_in:
-                        try:
-                            carousel_media = self._iphone_struct['carousel_media']
-                            orig_url = carousel_media[idx]['image_versions2']['candidates'][0]['url']
-                            display_url = re.sub(r'([?&])se=\d+&?', r'\1', orig_url).rstrip('&')
-                        except (InstaloaderException, KeyError, IndexError) as err:
-                            self._context.error(f"Unable to fetch high quality image version of {self}: {err}")
-                    yield PostSidecarNode(is_video=is_video, display_url=display_url,
-                                          video_url=node['video_url'] if is_video else None)
+            last = len(edges) - 1
+            selected = slice(last if start < 0 else start, (last if end < 0 else end) + 1)
+            if any(e['node']['is_video'] and not browserpages.usable_post_url(e['node'].get('video_url'))
+                   for e in edges[selected]):
+                refreshed = self._full_metadata.get('edge_sidecar_to_children', {}).get('edges', [])
+                if len(refreshed) != len(edges):
+                    raise BadResponseException(f'Carousel size changed for {self.shortcode}.')
+                edges = refreshed
+            for edge in edges[selected]:
+                node = edge['node']
+                yield PostSidecarNode(node['is_video'], node['display_url'], node.get('video_url'))
 
     @property
     def caption(self) -> Optional[str]:
         """Caption."""
-        if "edge_media_to_caption" in self._node and self._node["edge_media_to_caption"]["edges"]:
-            return _optional_normalize(self._node["edge_media_to_caption"]["edges"][0]["node"]["text"])
-        elif "caption" in self._node:
-            return _optional_normalize(self._node["caption"])
-        return None
+        return _caption(self._node)
 
     @property
     def caption_hashtags(self) -> List[str]:
@@ -616,10 +552,7 @@ class Post:
         """Printable caption, useful as a format specifier for --filename-pattern.
 
         .. versionadded:: 4.2.6"""
-        def _elliptify(caption):
-            pcaption = ' '.join([s.replace('/', '\u2215') for s in caption.splitlines() if s]).strip()
-            return (pcaption[:30] + "\u2026") if len(pcaption) > 31 else pcaption
-        return _elliptify(self.caption) if self.caption else ''
+        return _printable_caption(self.caption) if self.caption else ''
 
     @property
     def accessibility_caption(self) -> Optional[str]:
@@ -647,38 +580,7 @@ class Post:
 
     @property
     def video_url(self) -> Optional[str]:
-        """URL of the video, or None."""
-        if self.is_video:
-            version_urls = []
-            try:
-                version_urls.append(self._field('video_url'))
-            except (InstaloaderException, KeyError, IndexError) as err:
-                self._context.error(f"Warning: Unable to fetch video from graphql of {self}: {err}")
-            if self._context.iphone_support and self._context.is_logged_in:
-                try:
-                    version_urls.extend(version['url'] for version in self._iphone_struct['video_versions'])
-                except (InstaloaderException, KeyError, IndexError) as err:
-                    self._context.error(f"Unable to fetch high-quality video version of {self}: {err}")
-            version_urls = list(dict.fromkeys(version_urls))
-            if len(version_urls) == 0:
-                return None
-            if len(version_urls) == 1:
-                return version_urls[0]
-            url_candidates: List[Tuple[int, str]] = []
-            for idx, version_url in enumerate(version_urls):
-                try:
-                    url_candidates.append((
-                        int(self._context.head(version_url, allow_redirects=True).headers.get('Content-Length', 0)),
-                        version_url
-                    ))
-                except (InstaloaderException, KeyError, IndexError) as err:
-                    self._context.error(f"Video URL candidate {idx+1}/{len(version_urls)} for {self}: {err}")
-            if not url_candidates:
-                # All candidates fail: Fallback to default URL and handle errors later at the actual download attempt
-                return version_urls[0]
-            url_candidates.sort()
-            return url_candidates[-1][1]
-        return None
+        return self._field('video_url') if self.is_video else None
 
     @property
     def video_view_count(self) -> Optional[int]:
@@ -691,16 +593,7 @@ class Post:
 
     @property
     def video_play_count(self) -> Optional[int]:
-        """Play count of the video, or None.
-
-        .. versionadded:: 4.14.3"""
-        if self.is_video:
-            play_count = self._field('video_play_count')
-            # Not logged in, the clips connection is null.
-            if play_count is None and self.video_view_count is None and self._context.is_logged_in:
-                play_count = Post._fetch_play_count_from_clips(self._context, str(self.owner_id), self.shortcode)
-            return play_count
-        return None
+        return self._node.get('video_play_count', self._node.get('play_count'))
 
     @property
     def video_duration(self) -> Optional[float]:
@@ -728,8 +621,6 @@ class Post:
     @property
     def comments(self) -> int:
         """Comment count including answers"""
-        # If the count is already present in `self._node`, do not use `self._field` which could trigger fetching the
-        # full metadata dict.
         comments = self._node.get('edge_media_to_comment')
         if comments and 'count' in comments:
             return comments['count']
@@ -738,152 +629,21 @@ class Post:
         except KeyError:
             return self._field('edge_media_to_comment', 'count')
 
-    def _get_comments_via_iphone_endpoint(self) -> Iterable[PostComment]:
-        """
-        Iterate over all comments of the post via an iPhone endpoint.
-
-        .. versionadded:: 4.10.3
-           fallback for :issue:`2125`.
-        """
-        def _query(min_id=None):
-            pagination_params = {"min_id": min_id} if min_id is not None else {}
-            return self._context.get_iphone_json(
-                f"api/v1/media/{self.mediaid}/comments/",
-                {
-                    "can_support_threading": "true",
-                    "permalink_enabled": "false",
-                    **pagination_params,
-                },
-            )
-
-        def _answers(comment_node):
-            def _answer(child_comment):
-                return PostCommentAnswer(
-                    id=int(child_comment["pk"]),
-                    created_at_utc=datetime.utcfromtimestamp(child_comment["created_at"]),
-                    text=child_comment["text"],
-                    owner=Profile.from_iphone_struct(self._context, child_comment["user"]),
-                    likes_count=child_comment["comment_like_count"],
-                )
-
-            child_comment_count = comment_node["child_comment_count"]
-            if child_comment_count == 0:
-                return
-            preview_child_comments = comment_node["preview_child_comments"]
-            if child_comment_count == len(preview_child_comments):
-                yield from (
-                    _answer(child_comment) for child_comment in preview_child_comments
-                )
-                return
-            pk = comment_node["pk"]
-            answers_json = self._context.get_iphone_json(
-                f"api/v1/media/{self.mediaid}/comments/{pk}/child_comments/",
-                {"max_id": ""},
-            )
-            yield from (
-                _answer(child_comment) for child_comment in answers_json["child_comments"]
-            )
-
-        def _paginated_comments(comments_json):
-            for comment_node in comments_json.get("comments", []):
-                yield PostComment.from_iphone_struct(
-                    self._context, comment_node, _answers(comment_node), self
-                )
-
-            next_min_id = comments_json.get("next_min_id")
-            if next_min_id:
-                yield from _paginated_comments(_query(next_min_id))
-
-        return _paginated_comments(_query())
-
     def get_comments(self) -> Iterable[PostComment]:
-        """Iterate over all comments of the post.
+        def answer(node):
+            reply = PostComment(self._context, node, iter(()), self)
+            return PostCommentAnswer(reply.id, reply.created_at_utc, reply.text, reply.owner, reply.likes_count)
 
-        Each comment is represented by a PostComment NamedTuple with fields text (string), created_at (datetime),
-        id (int), owner (:class:`Profile`) and answers (:class:`~typing.Iterator` [:class:`PostCommentAnswer`])
-        if available.
-
-        .. versionchanged:: 4.7
-           Change return type to ``Iterable``.
-        """
-        if not self._context.is_logged_in:
-            raise LoginRequiredException("Login required to access comments of a post.")
-
-        def _postcommentanswer(node):
-            return PostCommentAnswer(id=int(node['id']),
-                                     created_at_utc=datetime.utcfromtimestamp(node['created_at']),
-                                     text=node['text'],
-                                     owner=Profile(self._context, node['owner']),
-                                     likes_count=node.get('edge_liked_by', {}).get('count', 0))
-
-        def _postcommentanswers(node):
-            if 'edge_threaded_comments' not in node:
-                return
-            answer_count = node['edge_threaded_comments']['count']
-            if answer_count == 0:
-                # Avoid doing additional requests if there are no comment answers
-                return
-            answer_edges = node['edge_threaded_comments']['edges']
-            if answer_count == len(answer_edges):
-                # If the answer's metadata already contains all comments, don't do GraphQL requests to obtain them
-                yield from (_postcommentanswer(comment['node']) for comment in answer_edges)
-                return
-            yield from NodeIterator(
-                self._context,
-                '51fdd02b67508306ad4484ff574a0b62',
-                lambda d: d['data']['comment']['edge_threaded_comments'],
-                _postcommentanswer,
-                {'comment_id': node['id']},
-                'https://www.instagram.com/p/{0}/'.format(self.shortcode),
-            )
-
-        def _postcomment(node):
-            return PostComment(context=self._context, node=node,
-                               answers=_postcommentanswers(node), post=self)
-        if self.comments == 0:
-            # Avoid doing additional requests if there are no comments
-            return []
-
-        try:
-            comment_edges = self._field("edge_media_to_parent_comment", "edges")
-        except KeyError:
-            comment_edges = self._field("edge_media_to_comment", "edges")
-
-        answers_count = sum(edge['node'].get('edge_threaded_comments', {}).get('count', 0) for edge in comment_edges)
-
-        if self.comments == len(comment_edges) + answers_count:
-            # If the Post's metadata already contains all parent comments, don't do GraphQL requests to obtain them
-            return [_postcomment(comment['node']) for comment in comment_edges]
-
-        if self.comments > NodeIterator.page_length():
-            # comments pagination via our graphql query does not work reliably anymore (issue #2125), fallback to an
-            # iphone endpoint if needed.
-            return self._get_comments_via_iphone_endpoint()
-
-        return NodeIterator(
-            self._context,
-            '97b41c52301f77ce508f55e66d17620e',
-            lambda d: d['data']['shortcode_media']['edge_media_to_parent_comment'],
-            _postcomment,
-            {'shortcode': self.shortcode},
-            'https://www.instagram.com/p/{0}/'.format(self.shortcode),
-        )
+        found = False
+        for node, children in browserpages.comment_threads(self._context, self.shortcode, self.mediaid):
+            found = True
+            yield PostComment(self._context, node, map(answer, children), self)
+        if not found and self.comments:
+            raise BadResponseException('Browser page did not expose comments for this post.')
 
     def get_likes(self) -> Iterator['Profile']:
-        """
-        Iterate over all likes of the post. A :class:`Profile` instance of each likee is yielded.
-
-        .. versionchanged:: 4.5.4
-           Require being logged in (as required by Instagram).
-        """
-        if not self._context.is_logged_in:
-            raise LoginRequiredException("Login required to access likes of a post.")
-        if self.likes == 0:
-            # Avoid doing additional requests if there are no comments
-            return
-        data = self._context.get_json(f"api/v1/media/{self.mediaid}/likers/", {})
-        for user in data["users"]:
-            yield Profile(self._context, user)
+        code = browserpages.segment(self.shortcode, browserpages.CODE)
+        return browserpages.people(self._context, f'/p/{code}/liked_by/')
 
     @property
     def is_sponsored(self) -> bool:
@@ -911,24 +671,9 @@ class Post:
 
     @property
     def location(self) -> Optional[PostLocation]:
-        """
-        If the Post has a location, returns PostLocation NamedTuple with fields 'id', 'lat' and 'lng' and 'name'.
-
-        .. versionchanged:: 4.2.9
-           Require being logged in (as required by Instagram), return None if not logged-in.
-        """
-        loc = self._field("location")
-        if self._location or not loc:
-            return self._location
-        if not self._context.is_logged_in:
-            return None
-        location_id = int(loc['id'])
-        if any(k not in loc for k in ('name', 'slug', 'has_public_page', 'lat', 'lng')):
-            loc.update(self._context.get_json("explore/locations/{0}/".format(location_id),
-                                              params={'__a': 1, '__d': 'dis'})['native_location_data']['location_info'])
-        self._location = PostLocation(location_id, loc['name'], loc['slug'], loc['has_public_page'],
-                                      loc.get('lat'), loc.get('lng'))
-        return self._location
+        loc = self._node.get('location')
+        return PostLocation(int(loc.get('pk') or loc['id']), loc['name'], loc.get('slug'), loc.get('has_public_page'),
+                            loc.get('lat'), loc.get('lng')) if loc else None
 
     @property
     def is_pinned(self) -> bool:
@@ -973,125 +718,61 @@ class Profile:
         assert "username" in node
         assert "id" in node or "pk" in node
         self._context = context
-        self._has_public_story: Optional[bool] = None
         self._node = node
         self._has_full_metadata = False
-        # The profile's data embedded in its page, including its first posts, if loaded from there when not logged in
-        self._page_user: Optional[Dict[str, Any]] = None
+        self._relation_row = False
+        self._browser_links: List[str] = []
+        self._browser_reels_tab: Optional[bool] = None
         self._iphone_struct_ = None
         if 'iphone_struct' in node:
-            # if loaded from JSON with load_structure_from_file()
             self._iphone_struct_ = node['iphone_struct']
 
     @classmethod
     def from_username(cls, context: InstaloaderContext, username: str) -> "Profile":
-        """Create a Profile instance from a given username, raise exception if it does not exist.
-
-        See also :meth:`Instaloader.check_profile_id`.
-
-        :param context: :attr:`Instaloader.context`
-        :param username: Username
-        :raises: :class:`ProfileNotExistsException`
-        """
-        node, page_user = cls._from_page(context, username)
-        profile = cls(context, node)
-        if not context.is_logged_in:
-            # The page has all that a logged-out visitor sees, including the first posts for get_posts().
-            profile._page_user = page_user
-            profile._has_full_metadata = True
+        node, links, reels_tab = browserpages.profile_data(context, username)
+        profile = cls(context, cls._normalize_profile_data(node))
+        profile._has_full_metadata = True
+        profile._browser_links = links
+        profile._browser_reels_tab = reels_tab
+        context.profile_id_cache[profile.userid] = profile
         return profile
 
-    @staticmethod
-    def _from_page(context: InstaloaderContext, username: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Return the node of a profile and the user data that its page embeds."""
-        # Resolve the profile through its public web page, which Instagram renders with the
-        # profile embedded. The web_profile_info endpoint previously used here is refused
-        # with HTTP 400 for some professional profiles, and with HTTP 401 or 429 for some
-        # sessions, both anonymously and when logged in.
-        try:
-            page = context.get_page_data("{0}/".format(username.lower()))
-        except QueryReturnedNotFoundException:
-            page = []
-        # The page embeds two queries for the profile: one for its details and one for its
-        # posts.
-        user: Dict[str, Any] = {}
-        for data in page:
-            user.update(data.get("xig_user_by_username") or {})
-        if not user.get("pk"):
-            raise ProfileNotExistsException("Profile {} does not exist.".format(username))
-        # The page's "id" is not the user ID, which is "pk".
-        node = dict(user, id=user["pk"])
-        node.pop("polaris_ordered_timeline_connection", None)
-        if context.is_logged_in:
-            # The page shows the profile as a logged-out visitor sees it. Leave the missing
-            # fields, notably the viewer's relationship to the profile, such as
-            # followed_by_viewer, to the GraphQL profile query in _obtain_metadata().
-            return node, user
-        return Profile._normalize_profile_data(node), user
+    @classmethod
+    def _from_relation_row(cls, context: InstaloaderContext, row: Dict[str, Any]) -> "Profile":
+        profile = cls(context, row)
+        profile._relation_row = True
+        context.profile_id_cache[profile.userid] = profile
+        return profile
 
     @classmethod
     def from_id(cls, context: InstaloaderContext, profile_id: int) -> "Profile":
-        """Create a Profile instance from a given userid. If possible, use :meth:`Profile.from_username`
-        or constructor directly rather than this method, since it requires more requests.
-
-        :param context: :attr:`Instaloader.context`
-        :param profile_id: userid
-        :raises: :class:`ProfileNotExistsException`
-        """
-        if profile_id in context.profile_id_cache:
-            return context.profile_id_cache[profile_id]
-        try:
-            user = context.doc_id_graphql_query(
-                '27937681195819736',
-                {
-                    "id": str(profile_id),
-                    "render_surface": "PROFILE",
-                    "__relay_internal__pv__PolarisCannesGuardianExperienceEnabledrelayprovider": True,
-                    "__relay_internal__pv__PolarisCASB976ProfileEnabledrelayprovider": False,
-                    "__relay_internal__pv__PolarisRepostsConsumptionEnabledrelayprovider": False,
-                    "__relay_internal__pv__PolarisWebSchoolsEnabledrelayprovider": False,
-                    "enable_integrity_filters": True,
-                },
-                web_api=True,
-            ).get('data', {}).get('user')
-        except QueryReturnedNotFoundException:
-            user = None
-        if user and user.get('username'):
-            profile = cls(context, cls._normalize_profile_data(user))
-        else:
-            raise ProfileNotExistsException("No profile found, the user may have blocked you (ID: " +
-                                            str(profile_id) + ").")
-        context.profile_id_cache[profile_id] = profile
-        return profile
+        if profile_id not in context.profile_id_cache:
+            raise BadResponseException('Open a profile by username before looking it up by numeric ID.')
+        return context.profile_id_cache[profile_id]
 
     @classmethod
     def from_iphone_struct(cls, context: InstaloaderContext, media: Dict[str, Any]) -> "Profile":
         """Create a profile from a given iphone_struct.
 
         .. versionadded:: 4.9"""
-        return cls(context, {
-            "id": media["pk"],
-            "username": media["username"],
-            "is_private": media["is_private"],
-            "full_name": media["full_name"],
-            "profile_pic_url_hd": media["profile_pic_url"],
-            "iphone_struct": media,
-        })
+        node = {'id': media['pk'], 'username': media['username'], 'iphone_struct': media}
+        for key, field in [('is_private', 'is_private'), ('full_name', 'full_name'),
+                           ('profile_pic_url', 'profile_pic_url_hd')]:
+            if key in media:
+                node[field] = media[key]
+        return cls(context, node)
 
     @classmethod
     def own_profile(cls, context: InstaloaderContext) -> "Profile":
-        """Return own profile if logged-in.
-
-        :param context: :attr:`Instaloader.context`
-
-        .. versionadded:: 4.5.2"""
-        if not context.is_logged_in:
-            raise LoginRequiredException("Login required to access own profile.")
-        return cls(context, context.graphql_query("d6f4427fbe92d846298cf93df0b937d3", {})["data"]["user"])
+        name = context.test_login()
+        if not name:
+            raise LoginRequiredException('The profile editor could not confirm the current user.')
+        return cls.from_username(context, name)
 
     def _asdict(self):
+        if self._relation_row:
+            self._obtain_metadata()
         json_node = self._node.copy()
-        # remove posts to avoid "Circular reference detected" exception
         json_node.pop('edge_media_collections', None)
         json_node.pop('edge_owner_to_timeline_media', None)
         json_node.pop('edge_saved_media', None)
@@ -1101,44 +782,15 @@ class Profile:
         return json_node
 
     def _obtain_metadata(self):
-        try:
-            if not self._has_full_metadata:
-                if not self._context.is_logged_in:
-                    # Instagram refuses the GraphQL profile query and web_profile_info when
-                    # not logged in, so take the profile from its page.
-                    self._node, self._page_user = self._from_page(self._context, self.username)
-                    self._has_full_metadata = True
-                    return
-                user_id = self._node.get('id') or self._node.get('pk')
-                variables = {
-                    "id": str(user_id),
-                    "render_surface": "PROFILE",
-                    "__relay_internal__pv__PolarisCannesGuardianExperienceEnabledrelayprovider": True,
-                    "__relay_internal__pv__PolarisCASB976ProfileEnabledrelayprovider": False,
-                    "__relay_internal__pv__PolarisRepostsConsumptionEnabledrelayprovider": False,
-                    "__relay_internal__pv__PolarisWebSchoolsEnabledrelayprovider": False,
-                    "enable_integrity_filters": True,
-                }
-                data = self._context.doc_id_graphql_query('27937681195819736', variables)
-                if data is None:
-                    raise QueryReturnedNotFoundException('GraphQL query returned None')
-                user_data = data.get('data', {}).get('user')
-                if user_data is None:
-                    raise ProfileNotExistsException('Profile {} does not exist.'.format(self.username))
-                self._node = self._normalize_profile_data(user_data)
-                self._has_full_metadata = True
-        except (QueryReturnedNotFoundException, KeyError) as err:
-            top_search_results = TopSearchResults(self._context, self.username)
-            similar_profiles = [profile.username for profile in top_search_results.get_profiles()]
-            if similar_profiles:
-                if self.username in similar_profiles:
-                    raise ProfileNotExistsException(
-                        f"Profile {self.username} seems to exist, but could not be loaded.") from err
-                raise ProfileNotExistsException('Profile {} does not exist.\nThe most similar profile{}: {}.'
-                                                .format(self.username,
-                                                        's are' if len(similar_profiles) > 1 else ' is',
-                                                        ', '.join(similar_profiles[0:5]))) from err
-            raise ProfileNotExistsException('Profile {} does not exist.'.format(self.username)) from err
+        if not self._has_full_metadata:
+            profile = Profile.from_username(self._context, self._node['username'])
+            expected = self._node.get('id') or self._node['pk']
+            if str(profile.userid) != str(expected):
+                raise BadResponseException(f'Profile {self.username} does not match expected ID {expected}.')
+            self._node = profile._node
+            self._browser_links = profile._browser_links
+            self._browser_reels_tab = profile._browser_reels_tab
+            self._has_full_metadata = True
 
     @staticmethod
     def _normalize_profile_data(user_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1148,11 +800,8 @@ class Profile:
             normalized['id'] = normalized['pk']
         if 'edge_owner_to_timeline_media' not in normalized and 'media_count' in normalized:
             normalized['edge_owner_to_timeline_media'] = {'count': normalized['media_count']}
-        # The logged-out profile page has all_media_count instead.
         if 'edge_owner_to_timeline_media' not in normalized and 'all_media_count' in normalized:
             normalized['edge_owner_to_timeline_media'] = {'count': normalized['all_media_count']}
-        if 'edge_felix_video_timeline' not in normalized:
-            normalized['edge_felix_video_timeline'] = {'count': 0}
         if 'edge_followed_by' not in normalized and 'follower_count' in normalized:
             normalized['edge_followed_by'] = {'count': normalized['follower_count']}
         if 'edge_follow' not in normalized and 'following_count' in normalized:
@@ -1162,18 +811,11 @@ class Profile:
         if 'business_category_name' not in normalized and 'category' in normalized:
             normalized['business_category_name'] = normalized['category']
         friendship = normalized.get('friendship_status', {}) or {}
-        if 'followed_by_viewer' not in normalized:
-            normalized['followed_by_viewer'] = friendship.get('following', False)
-        if 'follows_viewer' not in normalized:
-            normalized['follows_viewer'] = friendship.get('followed_by', False)
-        if 'blocked_by_viewer' not in normalized:
-            normalized['blocked_by_viewer'] = friendship.get('blocking', False)
-        if 'has_blocked_viewer' not in normalized:
-            normalized['has_blocked_viewer'] = False
-        if 'has_requested_viewer' not in normalized:
-            normalized['has_requested_viewer'] = friendship.get('incoming_request', False)
-        if 'requested_by_viewer' not in normalized:
-            normalized['requested_by_viewer'] = friendship.get('outgoing_request', False)
+        for dest, source in [('followed_by_viewer', 'following'), ('follows_viewer', 'followed_by'),
+                             ('blocked_by_viewer', 'blocking'), ('has_requested_viewer', 'incoming_request'),
+                             ('requested_by_viewer', 'outgoing_request')]:
+            if source in friendship:
+                normalized.setdefault(dest, friendship[source])
         if 'profile_pic_url_hd' not in normalized:
             hd_info = normalized.get('hd_profile_pic_url_info')
             if hd_info and 'url' in hd_info:
@@ -1183,33 +825,20 @@ class Profile:
         return normalized
 
     def _metadata(self, *keys) -> Any:
-        try:
-            d = self._node
-            for key in keys:
-                d = d[key]
-            return d
-        except KeyError:
+        if keys[0] not in self._node:
             self._obtain_metadata()
-            d = self._node
-            for key in keys:
-                d = d[key]
-            return d
+        return _observed_field(self._node, keys)
 
     @property
     def _iphone_struct(self) -> Dict[str, Any]:
-        if not self._context.iphone_support:
-            raise IPhoneSupportDisabledException("iPhone support is disabled.")
-        if not self._context.is_logged_in:
-            raise LoginRequiredException("Login required to access iPhone profile info endpoint.")
-        if not self._iphone_struct_:
-            data = self._context.get_iphone_json(path='api/v1/users/{}/info/'.format(self.userid), params={})
-            self._iphone_struct_ = data['user']
+        if self._iphone_struct_ is None:
+            raise IPhoneSupportDisabledException('No mobile requests in the browser backend.')
         return self._iphone_struct_
 
     @property
     def userid(self) -> int:
         """User ID"""
-        return int(self._metadata('id'))
+        return int(self._node['id'] if 'id' in self._node else self._node['pk'])
 
     @property
     def username(self) -> str:
@@ -1237,15 +866,13 @@ class Profile:
 
     @property
     def mediacount(self) -> Optional[int]:
-        """Number of posts, or None if unavailable (e.g. when not logged in).
-
-        .. versionchanged:: 4.16
-           Returns None if unavailable (e.g. when not logged in)."""
-        return self._metadata('edge_owner_to_timeline_media', 'count')
+        return self._node.get('edge_owner_to_timeline_media', {}).get('count')
 
     @property
-    def igtvcount(self) -> int:
-        return self._metadata('edge_felix_video_timeline', 'count')
+    def igtvcount(self) -> Optional[int]:
+        if 'edge_felix_video_timeline' not in self._node:
+            self._obtain_metadata()
+        return (self._node.get('edge_felix_video_timeline') or {}).get('count')
 
     @property
     def followers(self) -> int:
@@ -1334,18 +961,8 @@ class Profile:
 
     @property
     def has_public_story(self) -> bool:
-        if not self._has_public_story:
-            self._obtain_metadata()
-            # query rate might be limited:
-            data = self._context.graphql_query('9ca88e465c3f866a76f7adee3871bdd8',
-                                               {'user_id': self.userid, 'include_chaining': False,
-                                                'include_reel': False, 'include_suggested_users': False,
-                                                'include_logged_out_extras': True,
-                                                'include_highlight_reels': False},
-                                               'https://www.instagram.com/{}/'.format(self.username))
-            self._has_public_story = data['data']['user']['has_public_story']
-        assert self._has_public_story is not None
-        return self._has_public_story
+        self._obtain_metadata()
+        return f'/stories/{self.username}/' in self._browser_links
 
     @property
     def has_viewable_story(self) -> bool:
@@ -1372,20 +989,7 @@ class Profile:
 
     @property
     def profile_pic_url(self) -> str:
-        """Return URL of profile picture. If logged in, the HD version is returned, otherwise a lower-quality version.
-
-        .. versionadded:: 4.0.3
-
-        .. versionchanged:: 4.2.1
-           Require being logged in for HD version (as required by Instagram)."""
-        if self._context.iphone_support and self._context.is_logged_in:
-            try:
-                return self._iphone_struct['hd_profile_pic_url_info']['url']
-            except (InstaloaderException, KeyError) as err:
-                self._context.error(f"Unable to fetch high quality profile pic: {err}")
-                return self._metadata("profile_pic_url_hd")
-        else:
-            return self._metadata("profile_pic_url_hd")
+        return self.profile_pic_url_no_iphone
 
     @property
     def profile_pic_url_no_iphone(self) -> str:
@@ -1400,231 +1004,61 @@ class Profile:
 	   Use :attr:`profile_pic_url`."""
         return self.profile_pic_url
 
-    def get_posts(self) -> NodeIterator[Post]:
-        """Retrieve all posts from a profile.
-
-        :rtype: NodeIterator[Post]
-        :raises PrivateProfileNotFollowedException: When logged in and the profile is private and not followed.
-        :raises LoginRequiredException: When not logged in and the profile is private."""
-        self._obtain_metadata()
+    def check_viewer_access(self) -> None:
+        if 'is_private' not in self._node:
+            self._obtain_metadata()
+        if self._node.get('is_private') is not True:
+            return
         if not self._context.is_logged_in:
-            # As the logged-out web app, take the first posts from the profile page, and query further ones
-            # (PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery_connection) by the page's "id" of the
-            # profile, which is not its user ID.
-            user = self._page_user
-            # The page shows no posts of a private profile, rather than an error.
-            if self.is_private:
-                raise LoginRequiredException(f"Login required to access the posts of private profile {self.username}.")
-            if user is None or "polaris_ordered_timeline_connection" not in user:
-                raise BadResponseException(f"The page of profile {self.username} did not contain its posts.")
-            return NodeIterator(
-                context=self._context,
-                edge_extractor=lambda d: d["data"]["node"]["polaris_ordered_timeline_connection"],
-                # The nodes lack most of the post's metadata, as in get_reels().
-                node_wrapper=lambda n: Post.from_shortcode(self._context, n["code"]),
-                query_variables={
-                    "id": user["id"],
-                    "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": False,
-                },
-                query_referer="https://www.instagram.com/{0}/".format(self.username),
-                is_first=Profile._make_is_newest_checker(),
-                doc_id="28904005159232689",
-                query_hash=None,
-                first_data=user["polaris_ordered_timeline_connection"],
-                web_api=True,
-            )
-        # Instagram answers with an empty timeline rather than an error in that case. Unlike followed_by_viewer,
-        # which defaults to False, friendship_status tells whether the follow state is actually known.
-        if (self.is_private and self.username != (self._context.username or '').lower() and
-                (self._node.get('friendship_status') or {}).get('following') is False):
-            raise PrivateProfileNotFollowedException("Profile {} is private but not followed.".format(self.username))
-        return NodeIterator(
-            context=self._context,
-            edge_extractor=lambda d: d["data"]["xdt_api__v1__feed__user_timeline_graphql_connection"],
-            node_wrapper=lambda n: Post.from_iphone_struct(self._context, n),
-            # The query and variables that the web app sends for a profile's posts tab
-            # (PolarisProfilePostsTabContentQuery_connection). Instagram answers the
-            # previous queries, 7898261790222653 ("execution error") and 28975909992013618
-            # (400 "feedback_required"), with errors.
-            # It must be sent to the web app's api/graphql endpoint.
-            query_variables={
-                "data": {
-                    "count": 12,
-                    "include_reel_media_seen_timestamp": True,
-                    "include_relationship_info": True,
-                    "latest_besties_reel_media": True,
-                    "latest_reel_media": True,
-                },
-                "first": 12,
-                "include_multi_captions": True,
-                "username": self.username,
-                "__relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider": True,
-                "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": True,
-                "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": False,
-                "__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider": False,
-                "__relay_internal__pv__PolarisReelsRecoDebugOverlayEnabledrelayprovider": False,
-            },
-            query_referer="https://www.instagram.com/{0}/".format(self.username),
-            is_first=Profile._make_is_newest_checker(),
-            doc_id="29104886249145907",
-            query_hash=None,
-            web_api=True,
-        )
+            raise LoginRequiredException(f'Login required to access private profile {self.username}.')
+        following = (self._node.get('friendship_status') or {}).get('following', self._node.get('followed_by_viewer'))
+        if self.username != (self._context.username or '').lower() and following is False:
+            raise PrivateProfileNotFollowedException(f'Profile {self.username} is private but not followed.')
+
+    def get_posts(self) -> NodeIterator[Post]:
+        self.check_viewer_access()
+        return browserpages.grid(self._context, f'/{self.username}/', self.username,
+                                 seed_view=self._context.take_profile_grid(self.username, self.userid), profile_id=self.userid)
 
     def get_saved_posts(self) -> NodeIterator[Post]:
-        """Get Posts that are marked as saved by the user.
-
-        :rtype: NodeIterator[Post]"""
-
         if self.username != self._context.username:
-            raise LoginRequiredException(f"Login as {self.username} required to get that profile's saved posts.")
-
-        return NodeIterator(
-            self._context,
-            'f883d95537fbcd400f466f63d42bd8a1',
-            lambda d: d['data']['user']['edge_saved_media'],
-            lambda n: Post(self._context, n),
-            {'id': self.userid},
-            'https://www.instagram.com/{0}/'.format(self.username),
-        )
+            raise LoginRequiredException('Login as the owner of the saved collection.')
+        return browserpages.grid(self._context, f'/{self.username}/saved/all-posts/')
 
     def get_tagged_posts(self) -> NodeIterator[Post]:
-        """Retrieve all posts where a profile is tagged.
-
-        :rtype: NodeIterator[Post]
-
-        .. versionadded:: 4.0.7"""
-        self._obtain_metadata()
-        return NodeIterator(
-            self._context,
-            'e31a871f7301132ceaab56507a66bbb7',
-            lambda d: d['data']['user']['edge_user_to_photos_of_you'],
-            lambda n: Post(self._context, n, self if int(n['owner']['id']) == self.userid else None),
-            {'id': self.userid},
-            'https://www.instagram.com/{0}/'.format(self.username),
-            is_first=Profile._make_is_newest_checker()
-        )
+        self.check_viewer_access()
+        return browserpages.grid(self._context, f'/{self.username}/tagged/', profile_id=self.userid)
 
     def get_reels(self) -> NodeIterator[Post]:
-        """Retrieve all reels from a profile.
-
-        :rtype: NodeIterator[Post]
-
-        .. versionadded:: 4.14.0
-
-        """
-        self._obtain_metadata()
-        return NodeIterator(
-            context = self._context,
-            edge_extractor = lambda d: d['data']['xdt_api__v1__clips__user__connection_v2'],
-            # Reels post info is incomplete relative to regular posts so we create a Post from the shortcode
-            # and fetch the additional metadata with an additional API request per Reel
-            node_wrapper = lambda n: Post.from_shortcode(context=self._context, shortcode=n["media"]["code"]),
-            query_variables = {'data': {
-                'page_size': 12, 'include_feed_video': True, "target_user_id": str(self.userid)}},
-            query_referer = 'https://www.instagram.com/{0}/'.format(self.username),
-            is_first = Profile._make_is_newest_checker(),
-            # fb_api_req_friendly_name=PolarisProfileReelsTabContentQuery_connection
-            doc_id = '7845543455542541',
-            query_hash = None,
-        )
+        self.check_viewer_access()
+        path = f'/{self.username}/reels/'
+        linked = any(link.rstrip('/').lower() == path.rstrip('/') for link in self._browser_links)
+        if self._browser_reels_tab is False and not linked and self._node.get('has_clips') is not True:
+            reason = ('profile reports no clips and has no Reels tab' if self._node.get('has_clips') is False
+                      else 'no Reels tab on the visible profile')
+            self._context.log(f'{self.username}: {reason}; skipping Reels.')
+            return browserpages.snapshot_iterator(self._context, path + '#no-tab', [], lambda n: Post(self._context, n))
+        return browserpages.grid(self._context, path, self.username, reels=True)
 
     def get_igtv_posts(self) -> NodeIterator[Post]:
-        """Retrieve all IGTV posts.
-
-        :rtype: NodeIterator[Post]
-
-        .. versionadded:: 4.3"""
-        self._obtain_metadata()
-        return NodeIterator(
-            self._context,
-            'bc78b344a68ed16dd5d7f264681c4c76',
-            lambda d: d['data']['user']['edge_felix_video_timeline'],
-            lambda n: Post(self._context, n, self),
-            {'id': self.userid},
-            'https://www.instagram.com/{0}/channel/'.format(self.username),
-            self._metadata('edge_felix_video_timeline'),
-            Profile._make_is_newest_checker()
-        )
+        self.check_viewer_access()
+        return browserpages.grid(self._context, f'/{self.username}/channel/', self.username)
 
     @staticmethod
     def _make_is_newest_checker() -> Callable[[Post, Optional[Post]], bool]:
         return lambda post, first: first is None or post.date_local > first.date_local
 
     def get_followed_hashtags(self) -> NodeIterator['Hashtag']:
-        """
-        Retrieve list of hashtags followed by given profile.
-        To use this, one needs to be logged in and private profiles has to be followed.
-
-        :rtype: NodeIterator[Hashtag]
-
-        .. versionadded:: 4.10
-        """
-        if not self._context.is_logged_in:
-            raise LoginRequiredException("Login required to get a profile's followers.")
-        self._obtain_metadata()
-        return NodeIterator(
-            self._context,
-            'e6306cc3dbe69d6a82ef8b5f8654c50b',
-            lambda d: d["data"]["user"]["edge_following_hashtag"],
-            lambda n: Hashtag(self._context, n),
-            {'id': str(self.userid)},
-            'https://www.instagram.com/{0}/'.format(self.username),
-        )
+        return browserpages.followed_hashtags(self._context, self.username, self.userid)
 
     def get_followers(self) -> NodeIterator['Profile']:
-        """
-        Retrieve list of followers of given profile.
-        To use this, one needs to be logged in and private profiles has to be followed.
-
-        :rtype: NodeIterator[Profile]
-        """
-        if not self._context.is_logged_in:
-            raise LoginRequiredException("Login required to get a profile's followers.")
-        self._obtain_metadata()
-        return NodeIterator(
-            self._context,
-            '37479f2b8209594dde7facb0d904896a',
-            lambda d: d['data']['user']['edge_followed_by'],
-            lambda n: Profile(self._context, n),
-            {'id': str(self.userid)},
-            'https://www.instagram.com/{0}/'.format(self.username),
-        )
+        return browserpages.followers(self._context, self.username, self.userid)
 
     def get_followees(self) -> NodeIterator['Profile']:
-        """
-        Retrieve list of followees (followings) of given profile.
-        To use this, one needs to be logged in and private profiles has to be followed.
-
-        :rtype: NodeIterator[Profile]
-        """
-        if not self._context.is_logged_in:
-            raise LoginRequiredException("Login required to get a profile's followees.")
-        self._obtain_metadata()
-        return NodeIterator(
-            self._context,
-            '58712303d941c6855d4e888c5f0cd22f',
-            lambda d: d['data']['user']['edge_follow'],
-            lambda n: Profile(self._context, n),
-            {'id': str(self.userid)},
-            'https://www.instagram.com/{0}/'.format(self.username),
-        )
+        return browserpages.followees(self._context, self.username, self.userid)
 
     def get_similar_accounts(self) -> Iterator['Profile']:
-        """
-        Retrieve list of suggested / similar accounts for this profile.
-        To use this, one needs to be logged in.
-
-        .. versionadded:: 4.4
-        """
-        if not self._context.is_logged_in:
-            raise LoginRequiredException("Login required to get a profile's similar accounts.")
-        self._obtain_metadata()
-        yield from (Profile(self._context, edge["node"]) for edge in
-                    self._context.graphql_query("ad99dd9d3646cc3c0dda65debcd266a7",
-                                                {"user_id": str(self.userid), "include_chaining": True},
-                                                "https://www.instagram.com/{0}/"
-                                                .format(self.username))["data"]["user"]["edge_chaining"]["edges"])
+        return browserpages.people(self._context, f'/{self.username}/', panel='similar')
 
 
 class StoryItem:
@@ -1644,7 +1078,6 @@ class StoryItem:
         self._owner_profile = owner_profile
         self._iphone_struct_ = None
         if 'iphone_struct' in node:
-            # if loaded from JSON with load_structure_from_file()
             self._iphone_struct_ = node['iphone_struct']
 
     def _asdict(self):
@@ -1679,41 +1112,21 @@ class StoryItem:
 
     @classmethod
     def from_mediaid(cls, context: InstaloaderContext, mediaid: int) -> "StoryItem":
-        """Create a StoryItem object from a given mediaid.
-
-        .. versionadded:: 4.9
-        """
-        pic_json = context.graphql_query(
-            '2b0673e0dc4580674a88d426fe00ea90',
-            {'shortcode': Post.mediaid_to_shortcode(mediaid)}
-        )
-        shortcode_media = pic_json['data']['shortcode_media']
-        if shortcode_media is None:
-            raise BadResponseException("Fetching StoryItem metadata failed.")
-        return cls(context, shortcode_media)
+        raise BadResponseException('Open the story viewer by username; an item ID alone is insufficient.')
 
     @property
     def _iphone_struct(self) -> Dict[str, Any]:
-        if not self._context.iphone_support:
-            raise IPhoneSupportDisabledException("iPhone support is disabled.")
-        if not self._context.is_logged_in:
-            raise LoginRequiredException("Login required to access iPhone media info endpoint.")
-        if not self._iphone_struct_:
-            data = self._context.get_iphone_json(
-                path='api/v1/feed/reels_media/?reel_ids={}'.format(self.owner_id), params={}
-            )
-            self._iphone_struct_ = {}
-            for item in data['reels'][str(self.owner_id)]['items']:
-                if item['pk'] == self.mediaid:
-                    self._iphone_struct_ = item
-                    break
+        if self._iphone_struct_ is None:
+            raise IPhoneSupportDisabledException('No mobile requests in the browser backend.')
         return self._iphone_struct_
 
     @property
     def owner_profile(self) -> Profile:
         """:class:`Profile` instance of the story item's owner."""
         if not self._owner_profile:
-            self._owner_profile = Profile.from_id(self._context, self._node['owner']['id'])
+            owner = self._node['owner']
+            self._owner_profile = (Profile(self._context, owner) if owner.get('username') else
+                                   Profile.from_id(self._context, int(owner['id'])))
         assert self._owner_profile is not None
         return self._owner_profile
 
@@ -1762,15 +1175,6 @@ class StoryItem:
 
     @property
     def url(self) -> str:
-        """URL of the picture / video thumbnail of the StoryItem"""
-        if self.typename in ["GraphStoryImage", "StoryImage"] and \
-                self._context.iphone_support and self._context.is_logged_in:
-            try:
-                orig_url = self._iphone_struct['image_versions2']['candidates'][0]['url']
-                url = re.sub(r'([?&])se=\d+&?', r'\1', orig_url).rstrip('&')
-                return url
-            except (InstaloaderException, KeyError, IndexError) as err:
-                self._context.error(f"Unable to fetch high quality image version of {self}: {err}")
         return self._node['display_resources'][-1]['src']
 
     @property
@@ -1785,11 +1189,7 @@ class StoryItem:
 
         .. versionadded:: 4.10
         """
-        if "edge_media_to_caption" in self._node and self._node["edge_media_to_caption"]["edges"]:
-            return _optional_normalize(self._node["edge_media_to_caption"]["edges"][0]["node"]["text"])
-        elif "caption" in self._node:
-            return _optional_normalize(self._node["caption"])
-        return None
+        return _caption(self._node)
 
     @property
     def caption_hashtags(self) -> List[str]:
@@ -1820,10 +1220,7 @@ class StoryItem:
 
         .. versionadded:: 4.10
         """
-        def _elliptify(caption):
-            pcaption = ' '.join([s.replace('/', '\u2215') for s in caption.splitlines() if s]).strip()
-            return (pcaption[:30] + "\u2026") if len(pcaption) > 31 else pcaption
-        return _elliptify(self.caption) if self.caption else ''
+        return _printable_caption(self.caption) if self.caption else ''
 
     @property
     def is_video(self) -> bool:
@@ -1832,38 +1229,7 @@ class StoryItem:
 
     @property
     def video_url(self) -> Optional[str]:
-        """URL of the video, or None."""
-        if self.is_video:
-            version_urls = []
-            try:
-                version_urls.append(self._node['video_resources'][-1]['src'])
-            except (InstaloaderException, KeyError, IndexError) as err:
-                self._context.error(f"Warning: Unable to fetch video from graphql of {self}: {err}")
-            if self._context.iphone_support and self._context.is_logged_in:
-                try:
-                    version_urls.extend(version['url'] for version in self._iphone_struct['video_versions'])
-                except (InstaloaderException, KeyError, IndexError) as err:
-                    self._context.error(f"Unable to fetch high-quality video version of {self}: {err}")
-            version_urls = list(dict.fromkeys(version_urls))
-            if len(version_urls) == 0:
-                return None
-            if len(version_urls) == 1:
-                return version_urls[0]
-            url_candidates: List[Tuple[int, str]] = []
-            for idx, version_url in enumerate(version_urls):
-                try:
-                    url_candidates.append((
-                        int(self._context.head(version_url, allow_redirects=True).headers.get('Content-Length', 0)),
-                        version_url
-                    ))
-                except (InstaloaderException, KeyError, IndexError) as err:
-                    self._context.error(f"Video URL candidate {idx+1}/{len(version_urls)} for {self}: {err}")
-            if not url_candidates:
-                # All candidates fail: Fallback to default URL and handle errors later at the actual download attempt
-                return version_urls[0]
-            url_candidates.sort()
-            return url_candidates[-1][1]
-        return None
+        return self._node['video_resources'][-1]['src'] if self.is_video else None
 
 
 class Story:
@@ -1876,9 +1242,7 @@ class Story:
     With a logged-in :class:`Instaloader` instance `L`, you may download all your visible user stories with::
 
        for story in L.get_stories():
-           # story is a Story object
            for item in story.get_items():
-               # item is a StoryItem object
                L.download_storyitem(item, ':stories')
 
     This class implements == and is hashable.
@@ -1892,7 +1256,6 @@ class Story:
         self._node = node
         self._unique_id: Optional[str] = None
         self._owner_profile: Optional[Profile] = None
-        self._iphone_struct_: Optional[Dict[str, Any]] = None
 
     def __repr__(self):
         return '<Story by {} changed {:%Y-%m-%d_%H-%M-%S_UTC}>'.format(self.owner_username, self.latest_media_utc)
@@ -1963,23 +1326,8 @@ class Story:
         """The story owner's ID."""
         return self.owner_profile.userid
 
-    def _fetch_iphone_struct(self) -> None:
-        if self._context.iphone_support and self._context.is_logged_in and not self._iphone_struct_:
-            data = self._context.get_iphone_json(
-                path='api/v1/feed/reels_media/?reel_ids={}'.format(self.owner_id), params={}
-            )
-            self._iphone_struct_ = data['reels'][str(self.owner_id)]
-
     def get_items(self) -> Iterator[StoryItem]:
-        """Retrieve all items from a story."""
-        self._fetch_iphone_struct()
-        for item in reversed(self._node['items']):
-            if self._iphone_struct_ is not None:
-                for iphone_struct_item in self._iphone_struct_['items']:
-                    if iphone_struct_item['pk'] == int(item['id']):
-                        item['iphone_struct'] = iphone_struct_item
-                        break
-            yield StoryItem(self._context, item, self.owner_profile)
+        return (StoryItem(self._context, n, self.owner_profile) for n in reversed(self._node['items']))
 
 
 class Highlight(Story):
@@ -1993,9 +1341,7 @@ class Highlight(Story):
     USER with::
 
        for highlight in L.get_highlights(USER):
-           # highlight is a Highlight object
            for item in highlight.get_items():
-               # item is a StoryItem object
                L.download_storyitem(item, '{}/{}'.format(highlight.owner_username, highlight.title))
 
     This class implements == and is hashable.
@@ -2009,7 +1355,6 @@ class Highlight(Story):
         super().__init__(context, node)
         self._owner_profile = owner
         self._items: Optional[List[Dict[str, Any]]] = None
-        self._iphone_struct_: Optional[Dict[str, Any]] = None
 
     def __repr__(self):
         return '<Highlight by {}: {}>'.format(self.owner_username, self.title)
@@ -2034,7 +1379,10 @@ class Highlight(Story):
     @property
     def cover_url(self) -> str:
         """URL of the highlights' cover."""
-        return self._node['cover_media']['thumbnail_src']
+        url = self._node['cover_media'].get('thumbnail_src')
+        if not url:
+            raise BadResponseException('No highlight cover on the viewer page.')
+        return url
 
     @property
     def cover_cropped_url(self) -> str:
@@ -2042,18 +1390,10 @@ class Highlight(Story):
         return self._node['cover_media_cropped_thumbnail']['url']
 
     def _fetch_items(self):
-        if not self._items:
-            self._items = self._context.graphql_query("45246d3fe16ccc6577e0bd297a5db1ab",
-                                                      {"reel_ids": [], "tag_names": [], "location_ids": [],
-                                                       "highlight_reel_ids": [str(self.unique_id)],
-                                                       "precomposed_overlay": False})['data']['reels_media'][0]['items']
-
-    def _fetch_iphone_struct(self) -> None:
-        if self._context.iphone_support and self._context.is_logged_in and not self._iphone_struct_:
-            data = self._context.get_iphone_json(
-                path='api/v1/feed/reels_media/?reel_ids=highlight:{}'.format(self.unique_id), params={}
-            )
-            self._iphone_struct_ = data['reels']['highlight:{}'.format(self.unique_id)]
+        if self._items is None:
+            self._items = self._node.get('items')
+            if self._items is None:
+                self._items = browserpages.story_group(self._context, self.owner_profile, str(self.unique_id))['items']
 
     @property
     def itemcount(self) -> int:
@@ -2063,17 +1403,9 @@ class Highlight(Story):
         return len(self._items)
 
     def get_items(self) -> Iterator[StoryItem]:
-        """Retrieve all associated highlight items."""
         self._fetch_items()
-        self._fetch_iphone_struct()
         assert self._items is not None
-        for item in self._items:
-            if self._iphone_struct_ is not None:
-                for iphone_struct_item in self._iphone_struct_['items']:
-                    if iphone_struct_item['pk'] == int(item['id']):
-                        item['iphone_struct'] = iphone_struct_item
-                        break
-            yield StoryItem(self._context, item, self.owner_profile)
+        return (StoryItem(self._context, n, self.owner_profile) for n in self._items)
 
 
 class Hashtag:
@@ -2111,7 +1443,6 @@ class Hashtag:
         :param name: Hashtag, without preceding '#'
         :raises: :class:`QueryReturnedNotFoundException`
         """
-        # pylint:disable=protected-access
         hashtag = cls(context, {'name': name.lower()})
         hashtag._obtain_metadata()
         return hashtag
@@ -2121,20 +1452,17 @@ class Hashtag:
         """Hashtag name lowercased, without preceding '#'"""
         return self._node["name"].lower()
 
-    def _query(self, params):
-        json_response = self._context.get_iphone_json(
-            "api/v1/tags/web_info/", {**params, "tag_name": self.name}
-        )
-        return json_response["graphql"]["hashtag"] if "graphql" in json_response else json_response["data"]
-
     def _obtain_metadata(self):
         if not self._has_full_metadata:
-            self._node = self._query({"__a": 1, "__d": "dis"})
+            path = '/explore/tags/' + browserpages.segment(self.name, r'\w+') + '/'
+            view = self._context.browser_page(path, lambda n: n.get('name') == self.name and
+                                             ('media_count' in n or 'profile_pic_url' in n))
+            if view.records:
+                self._node.update(max(view.records, key=len))
             self._has_full_metadata = True
 
     def _asdict(self):
         json_node = self._node.copy()
-        # remove posts
         json_node.pop("edge_hashtag_to_top_posts", None)
         json_node.pop("top", None)
         json_node.pop("edge_hashtag_to_media", None)
@@ -2153,17 +1481,9 @@ class Hashtag:
         return hash(self.name)
 
     def _metadata(self, *keys) -> Any:
-        try:
-            d = self._node
-            for key in keys:
-                d = d[key]
-            return d
-        except KeyError:
+        if keys[0] not in self._node:
             self._obtain_metadata()
-            d = self._node
-            for key in keys:
-                d = d[key]
-            return d
+        return _observed_field(self._node, keys)
 
     @property
     def hashtagid(self) -> int:
@@ -2183,24 +1503,14 @@ class Hashtag:
 
     @property
     def is_following(self) -> bool:
-        try:
-            return self._metadata("is_following")
-        except KeyError:
-            return bool(self._metadata("following"))
+        if not {'is_following', 'following'}.intersection(self._node):
+            self._obtain_metadata()
+        key = 'is_following' if 'is_following' in self._node else 'following'
+        return bool(_observed_field(self._node, (key,)))
 
     def get_top_posts(self) -> Iterator[Post]:
-        """Yields the top posts of the hashtag."""
-        try:
-            yield from (Post(self._context, edge["node"])
-                        for edge in self._metadata("edge_hashtag_to_top_posts", "edges"))
-        except KeyError:
-            yield from SectionIterator(
-                self._context,
-                lambda d: d["data"]["top"],
-                lambda m: Post.from_iphone_struct(self._context, m),
-                f"explore/tags/{self.name}/",
-                self._metadata("top"),
-            )
+        path = '/explore/tags/' + browserpages.segment(self.name, r'\w+') + '/'
+        return browserpages.grid(self._context, path, panel='top')
 
     @property
     def mediacount(self) -> int:
@@ -2210,76 +1520,20 @@ class Hashtag:
         The number of posts with a certain hashtag may differ from the number of posts that can actually be accessed, as
         the hashtag count might include private posts
         """
-        try:
-            return self._metadata("edge_hashtag_to_media", "count")
-        except KeyError:
-            return self._metadata("media_count")
+        edge = 'edge_hashtag_to_media'
+        if edge not in self._node and 'media_count' not in self._node:
+            self._obtain_metadata()
+        keys = (edge, 'count') if 'count' in (self._node.get(edge) or {}) else ('media_count',)
+        return _observed_field(self._node, keys)
 
     def get_posts(self) -> Iterator[Post]:
-        """Yields the recent posts associated with this hashtag.
-
-        .. deprecated:: 4.9
-           Use :meth:`Hashtag.get_posts_resumable` as this method may return incorrect results (:issue:`1457`)"""
-        try:
-            self._metadata("edge_hashtag_to_media", "edges")
-            self._metadata("edge_hashtag_to_media", "page_info")
-            conn = self._metadata("edge_hashtag_to_media")
-            yield from (Post(self._context, edge["node"]) for edge in conn["edges"])
-            while conn["page_info"]["has_next_page"]:
-                data = self._query({'__a': 1, 'max_id': conn["page_info"]["end_cursor"]})
-                conn = data["edge_hashtag_to_media"]
-                yield from (Post(self._context, edge["node"]) for edge in conn["edges"])
-        except KeyError:
-            yield from SectionIterator(
-                self._context,
-                lambda d: d["data"]["recent"],
-                lambda m: Post.from_iphone_struct(self._context, m),
-                f"explore/tags/{self.name}/",
-                self._metadata("recent"),
-            )
+        return self.get_posts_resumable()
 
     def get_all_posts(self) -> Iterator[Post]:
-        """Yields all posts, i.e. all most recent posts and the top posts, in almost-chronological order."""
-        sorted_top_posts = iter(sorted(islice(self.get_top_posts(), 9), key=lambda p: p.date_utc, reverse=True))
-        other_posts = self.get_posts_resumable()
-        next_top = next(sorted_top_posts, None)
-        next_other = next(other_posts, None)
-        while next_top is not None or next_other is not None:
-            if next_other is None:
-                assert next_top is not None
-                yield next_top
-                yield from sorted_top_posts
-                break
-            if next_top is None:
-                assert next_other is not None
-                yield next_other
-                yield from other_posts
-                break
-            if next_top == next_other:
-                yield next_top
-                next_top = next(sorted_top_posts, None)
-                next_other = next(other_posts, None)
-                continue
-            if next_top.date_utc > next_other.date_utc:
-                yield next_top
-                next_top = next(sorted_top_posts, None)
-            else:
-                yield next_other
-                next_other = next(other_posts, None)
+        return self.get_posts_resumable()
 
     def get_posts_resumable(self) -> NodeIterator[Post]:
-        """Get the recent posts of the hashtag in a resumable fashion.
-
-        :rtype: NodeIterator[Post]
-
-        .. versionadded:: 4.9"""
-        return NodeIterator(
-            self._context, "9b498c08113f1e09617a1703c22b2f32",
-            lambda d: d['data']['hashtag']['edge_hashtag_to_media'],
-            lambda n: Post(self._context, n),
-            {'tag_name': self.name},
-            f"https://www.instagram.com/explore/tags/{self.name}/"
-        )
+        return browserpages.grid(self._context, '/explore/tags/' + browserpages.segment(self.name, r'\w+') + '/')
 
 
 class TopSearchResults:
@@ -2294,14 +1548,14 @@ class TopSearchResults:
     """
 
     def __init__(self, context: InstaloaderContext, searchstring: str):
-        self._context = context
-        self._searchstring = searchstring
-        # The `__a` param is only needed to prevent `get_json()` from searching for 'window._sharedData'.
-        self._node = context.get_json('web/search/topsearch/',
-                                      params={'context': 'blended',
-                                              'query': searchstring,
-                                              'include_reel': False,
-                                              '__a': 1})
+        self._context, self._searchstring = context, searchstring
+        path = '/explore/search/keyword/?q=' + browserpages.quote(searchstring, safe='')
+        categories = ('users', 'places', 'hashtags')
+        view = context.browser_page(path, lambda n: any(isinstance(n.get(k), list) for k in categories))
+        self._node = {k: entries for n in view.records for k in ('users', 'places', 'hashtags')
+                      if isinstance(entries := n.get(k), list)}
+        if not self._node:
+            raise BadResponseException('No identifiable search results on browser page.')
 
     def get_profiles(self) -> Iterator[Profile]:
         """
@@ -2468,7 +1722,6 @@ def load_structure(context: InstaloaderContext, json_structure: dict) -> JsonExp
                 json_structure['node']['first_node'] = None
             return FrozenNodeIterator(**json_structure['node'])
     elif 'shortcode' in json_structure:
-        # Post JSON created with Instaloader v3
         return Post.from_shortcode(context, json_structure['shortcode'])
     raise InvalidArgumentException("Passed json structure is not an Instaloader JSON")
 
@@ -2484,7 +1737,6 @@ def load_structure_from_file(context: InstaloaderContext, filename: str) -> Json
     if compressed:
         fp = lzma.open(filename, 'rt')
     else:
-        # pylint:disable=consider-using-with
         fp = open(filename, 'rt')
     json_structure = json.load(fp)
     fp.close()

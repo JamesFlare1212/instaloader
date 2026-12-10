@@ -1,2 +1,12 @@
 __pycache__/
-.mypy_cache/
+*.py[cod]
+*.egg-info/
+/.venv/
+/.work/
+/.download/
+/scan.toml
+/.instaloader-diagnostics/
+/.mypy_cache/
+/.pytest_cache/
+/build/
+/dist/

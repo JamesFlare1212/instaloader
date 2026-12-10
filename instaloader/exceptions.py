@@ -2,7 +2,6 @@ class InstaloaderException(Exception):
     """Base exception for this script.
 
     :note: This exception should not be raised directly."""
-    pass
 
 
 class QueryReturnedBadRequestException(InstaloaderException):
@@ -22,7 +21,6 @@ class ProfileHasNoPicsException(InstaloaderException):
     .. deprecated:: 4.2.2
        Not raised anymore.
     """
-    pass
 
 
 class PrivateProfileNotFollowedException(InstaloaderException):
@@ -38,6 +36,10 @@ class LoginException(InstaloaderException):
 
 
 class TwoFactorAuthRequiredException(LoginException):
+    pass
+
+
+class BrowserVerificationRequiredException(TwoFactorAuthRequiredException):
     pass
 
 
@@ -59,7 +61,6 @@ class ConnectionException(InstaloaderException):
 
 class PostChangedException(InstaloaderException):
     """.. versionadded:: 4.2.2"""
-    pass
 
 
 class QueryReturnedNotFoundException(ConnectionException):
@@ -81,4 +82,10 @@ class AbortDownloadException(Exception):
 
     .. versionadded:: 4.7
     """
-    pass
+
+
+class RateLimited(AbortDownloadException):
+    def __init__(self, url, retry_after=None, server_date=None, *, additional=()):
+        super().__init__(f'HTTP 429 at {url}; stopping.')
+        self.url = url
+        self.notices = [(url, retry_after, server_date), *additional]

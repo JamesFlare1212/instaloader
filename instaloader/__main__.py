@@ -5,18 +5,25 @@ import datetime
 import os
 import re
 import sys
-from argparse import ArgumentParser, ArgumentTypeError, SUPPRESS
+from argparse import ArgumentParser, ArgumentTypeError, Namespace, SUPPRESS
+from contextlib import nullcontext, redirect_stdout
 from enum import IntEnum
-from typing import List, Optional
+from io import TextIOWrapper
+from typing import List, Optional, TextIO
 
-from . import (AbortDownloadException, BadCredentialsException, Instaloader, InstaloaderException,
-               InvalidArgumentException, LoginException, Post, Profile, ProfileNotExistsException, StoryItem,
-               TwoFactorAuthRequiredException, __version__, load_structure_from_file)
+from requests.cookies import RequestsCookieJar
+
+from . import (AbortDownloadException, BadCredentialsException, BadResponseException,
+               BrowserVerificationRequiredException, Instaloader, InstaloaderException, InvalidArgumentException,
+               LoginException, Post, Profile, ProfileNotExistsException, StoryItem, TwoFactorAuthRequiredException,
+               __version__, load_structure_from_file)
+from . import browserpages
 from .instaloader import (get_default_session_filename, get_default_stamps_filename)
-from .instaloadercontext import default_user_agent
 from .lateststamps import LatestStamps
+from .requestlog import RequestLog
+from .scanconfig import ScanTask, load_scan_tasks
 try:
-    import browser_cookie3  # type: ignore[import-untyped]
+    import browser_cookie3
     bc3_library = True
 except ImportError:
     bc3_library = False
@@ -32,7 +39,6 @@ class ExitCode(IntEnum):
     UNEXPECTED_ERROR = 99
 
 def usage_string():
-    # NOTE: duplicated in README.rst and docs/index.rst
     argv0 = os.path.basename(sys.argv[0])
     argv0 = "instaloader" if argv0 == "__main__.py" else argv0
     return """
@@ -40,6 +46,9 @@ def usage_string():
 {2:{1}} [--stories] [--highlights] [--tagged] [--reels] [--igtv]
 {2:{1}} [--login YOUR-USERNAME] [--fast-update]
 {2:{1}} profile | "#hashtag" | %%location_id | :stories | :feed | :saved
+{0} --login YOUR-USERNAME --list-following [PROFILE]
+{0} --login YOUR-USERNAME --list-followers [PROFILE]
+{0} --config FILE [--task NAME [NAME ...]]
 {0} --help""".format(argv0, len(argv0), '')
 
 
@@ -54,9 +63,6 @@ def http_status_code_list(code_list_str: str) -> List[int]:
 def filterstr_to_filterfunc(filter_str: str, item_type: type):
     """Takes an --post-filter=... or --storyitem-filter=... filter
      specification and makes a filter_func Callable out of it."""
-
-    # The filter_str is parsed, then all names occurring in its AST are replaced by loads to post.<name>. A
-    # function Post->bool is returned which evaluates the filter with the post as 'post' in its namespace.
 
     class TransformFilterAst(ast.NodeTransformer):
         def visit_Name(self, node: ast.Name):
@@ -76,7 +82,6 @@ def filterstr_to_filterfunc(filter_str: str, item_type: type):
                               filename=input_filename, mode='eval')
 
     def filterfunc(item) -> bool:
-        # pylint:disable=eval-used
         return bool(eval(compiled_filter, {'item': item, 'datetime': datetime.datetime}))
 
     return filterfunc
@@ -101,12 +106,12 @@ def get_cookies_from_instagram(domain: str, browser: str, cookie_file: Optional[
                                        "Supported browsers are Brave, Chrome, Chromium, Edge, Firefox, LibreWolf, "
                                        "Opera, Opera_GX, Safari and Vivaldi")
 
-    cookies = {}
-    browser_cookies = list(supported_browsers[browser](cookie_file=cookie_file))
+    cookies = RequestsCookieJar()
+    browser_cookies = supported_browsers[browser](cookie_file=cookie_file, domain_name=domain)
 
     for cookie in browser_cookies:
-        if domain in cookie.domain:
-            cookies[cookie.name] = cookie.value
+        if cookie.domain.lstrip('.').lower() in (domain, 'www.' + domain) and not cookie.is_expired():
+            cookies.set_cookie(cookie)
 
     if cookies:
         print(f"Cookies loaded successfully from {browser}")
@@ -118,7 +123,7 @@ def get_cookies_from_instagram(domain: str, browser: str, cookie_file: Optional[
 
 
 def import_session(browser: str, instaloader: Instaloader, cookiefile: Optional[str]):
-    cookie = get_cookies_from_instagram('instagram', browser, cookiefile)
+    cookie = get_cookies_from_instagram('instagram.com', browser, cookiefile)
     if cookie is not None:
         instaloader.context.update_cookies(cookie)
         username = instaloader.test_login()
@@ -127,6 +132,22 @@ def import_session(browser: str, instaloader: Instaloader, cookiefile: Optional[
         instaloader.context.username = username
         print(f"{username} has been successfully logged in.")
         print(f"Next time use --login={username} to reuse the same session.")
+
+
+def _print_relations(instaloader: Instaloader, relation: str, target: str, output: TextIO) -> None:
+    context = instaloader.context
+    if not context.username:
+        raise LoginException(f'Login is required to list {relation}.')
+    target = target or context.username
+    read_profiles = browserpages.followers if relation == 'followers' else browserpages.followees
+    with context.error_catcher(f'{relation.capitalize()} list of {target}'):
+        profiles = read_profiles(context, target)
+        print('id\tusername\tnickname', file=output)
+        for profile in profiles:
+            nickname = ''
+            with context.error_catcher(f'Nickname of {profile.username}'):
+                nickname = re.sub(r'[\x00-\x1f\x7f-\x9f]', ' ', profile.full_name or '')
+            print(f'{profile.userid}\t{profile.username}\t{nickname}', file=output)
 
 
 def _main(instaloader: Instaloader, targetlist: List[str],
@@ -143,9 +164,10 @@ def _main(instaloader: Instaloader, targetlist: List[str],
           max_count: Optional[int] = None, post_filter_str: Optional[str] = None,
           storyitem_filter_str: Optional[str] = None,
           browser: Optional[str] = None,
-          cookiefile: Optional[str] = None) -> ExitCode:
+          cookiefile: Optional[str] = None,
+          relation_listing: tuple[str, str, TextIO] | None = None,
+          exclude_followee_ids: frozenset[int] = frozenset()) -> ExitCode:
     """Download set of profiles, hashtags etc. and handle logging in and session files if desired."""
-    # Parse and generate filter function
     post_filter = None
     if post_filter_str is not None:
         post_filter = filterstr_to_filterfunc(post_filter_str, Post)
@@ -158,12 +180,10 @@ def _main(instaloader: Instaloader, targetlist: List[str],
     if latest_stamps_file is not None:
         latest_stamps = LatestStamps(latest_stamps_file)
         instaloader.context.log(f"Using latest stamps from {latest_stamps_file}.")
-    # load cookies if browser is not None
     if browser and bc3_library:
         import_session(browser.lower(), instaloader, cookiefile)
     elif browser and not bc3_library:
         raise InvalidArgumentException("browser_cookie3 library is needed to load cookies from browsers")
-    # Login, if desired
     if username is not None:
         if not re.match(r"^[A-Za-z0-9._]+$", username):
             instaloader.context.error("Warning: Parameter \"{}\" for --login is not a valid username.".format(username))
@@ -177,8 +197,9 @@ def _main(instaloader: Instaloader, targetlist: List[str],
             if password is not None:
                 try:
                     instaloader.login(username, password)
+                except BrowserVerificationRequiredException:
+                    instaloader.finish_browser_login()
                 except TwoFactorAuthRequiredException:
-                    # https://github.com/instaloader/instaloader/issues/1217
                     instaloader.context.error("Warning: There have been reports of 2FA currently not working. "
                                               "Consider importing session cookies from your browser with "
                                               "--load-cookies.")
@@ -197,15 +218,14 @@ def _main(instaloader: Instaloader, targetlist: List[str],
                     print("\nInterrupted by user.", file=sys.stderr)
                     return ExitCode.USER_ABORTED
         instaloader.context.log("Logged in as %s." % username)
-    # since 4.2.9 login is required for geotags
     if instaloader.download_geotags and not instaloader.context.is_logged_in:
         instaloader.context.error("Warning: Login is required to download geotags of posts.")
-    # Try block for KeyboardInterrupt (save session on ^C)
     profiles = set()
-    anonymous_retry_profiles = set()
+
     exit_code = ExitCode.SUCCESS
     try:
-        # Generate set of profiles, already downloading non-profile targets
+        if relation_listing is not None:
+            _print_relations(instaloader, *relation_listing)
         for target in targetlist:
             if (target.endswith('.json') or target.endswith('.json.xz')) and os.path.isfile(target):
                 with instaloader.context.error_catcher(target):
@@ -215,7 +235,7 @@ def _main(instaloader: Instaloader, targetlist: List[str],
                             instaloader.context.log("<{} ({}) skipped>".format(structure, target), flush=True)
                             continue
                         instaloader.context.log("Downloading {} ({})".format(structure, target))
-                        instaloader.download_post(structure, os.path.dirname(target))
+                        instaloader.download_post(structure, os.path.dirname(target), fast_update=fast_update)
                     elif isinstance(structure, StoryItem):
                         if storyitem_filter is not None and not storyitem_filter(structure):
                             instaloader.context.log("<{} ({}) skipped>".format(structure, target), flush=True)
@@ -229,21 +249,29 @@ def _main(instaloader: Instaloader, targetlist: List[str],
                         raise InvalidArgumentException("{} JSON file not supported as target"
                                                        .format(structure.__class__.__name__))
                 continue
-            # strip '/' characters to be more shell-autocompletion-friendly
             target = target.rstrip('/')
             with instaloader.context.error_catcher(target):
                 if re.match(r"^@[A-Za-z0-9._]+$", target):
                     instaloader.context.log("Retrieving followees of %s..." % target[1:])
-                    profile = Profile.from_username(instaloader.context, target[1:])
-                    for followee in profile.get_followees():
-                        instaloader.save_profile_id(followee)
-                        profiles.add(followee)
+                    for followee in browserpages.followees(instaloader.context, target[1:]):
+                        if followee.userid in exclude_followee_ids:
+                            continue
+                        with instaloader.context.error_catcher(followee.username):
+                            stored = instaloader.load_profile_id(followee.username)
+                            stamped = latest_stamps.get_profile_id(followee.username) if latest_stamps else None
+                            if any(uid not in (None, followee.userid) for uid in (stored, stamped)):
+                                raise BadResponseException('Following dialog and stored profile IDs differ; '
+                                                           'archive unchanged.')
+                            if stored is None:
+                                instaloader.save_profile_id(followee)
+                            profiles.add(followee)
                 elif re.match(r"^#\w+$", target):
                     instaloader.download_hashtag(hashtag=target[1:], max_count=max_count, fast_update=fast_update,
                                                  post_filter=post_filter,
                                                  profile_pic=download_profile_pic, posts=download_posts)
                 elif re.match(r"^-[A-Za-z0-9-_]+$", target):
-                    instaloader.download_post(Post.from_shortcode(instaloader.context, target[1:]), target)
+                    post = Post.from_shortcode(instaloader.context, target[1:], lazy=fast_update)
+                    instaloader.download_post(post, target, fast_update=fast_update)
                 elif re.match(r"^%[0-9]+$", target):
                     instaloader.download_location(location=target[1:], max_count=max_count, fast_update=fast_update,
                                                   post_filter=post_filter)
@@ -256,33 +284,7 @@ def _main(instaloader: Instaloader, targetlist: List[str],
                     instaloader.download_saved_posts(fast_update=fast_update, max_count=max_count,
                                                      post_filter=post_filter)
                 elif re.match(r"^[A-Za-z0-9._]+$", target):
-                    download_profile_content = download_posts or download_tagged or download_reels or download_igtv
-                    try:
-                        profile = instaloader.check_profile_id(target, latest_stamps)
-                        if instaloader.context.is_logged_in and profile.has_blocked_viewer:
-                            if download_profile_pic or (
-                                download_profile_content and not profile.is_private
-                            ):
-                                raise ProfileNotExistsException("{} blocked you; But we download her anonymously."
-                                                                .format(target))
-                            else:
-                                instaloader.context.error("{} blocked you.".format(target))
-                        else:
-                            profiles.add(profile)
-                    except ProfileNotExistsException as err:
-                        # Not only our profile.has_blocked_viewer condition raises ProfileNotExistsException,
-                        # check_profile_id() also does, since access to blocked profile may be responded with 404.
-                        if instaloader.context.is_logged_in and (download_profile_pic or download_profile_content):
-                            instaloader.context.log(err)
-                            instaloader.context.log("Trying again anonymously, helps in case you are just blocked.")
-                            with instaloader.anonymous_copy() as anonymous_loader:
-                                with instaloader.context.error_catcher():
-                                    anonymous_retry_profiles.add(anonymous_loader.check_profile_id(target,
-                                                                                                   latest_stamps))
-                                    instaloader.context.error("Warning: {} will be downloaded anonymously (\"{}\")."
-                                                              .format(target, err))
-                        else:
-                            raise
+                    profiles.add(instaloader.check_profile_id(target, latest_stamps))
                 else:
                     target_type = {
                         '#': 'hashtag',
@@ -296,68 +298,159 @@ def _main(instaloader: Instaloader, targetlist: List[str],
         if instaloader.context.iphone_support and profiles and (download_profile_pic or download_posts) and \
            not instaloader.context.is_logged_in:
             instaloader.context.log("Hint: Login to download higher-quality versions of pictures.")
-        instaloader.download_profiles(
-            profiles,
-            download_profile_pic,
-            download_posts,
-            download_tagged,
-            download_igtv,
-            download_highlights,
-            download_stories,
-            fast_update,
-            post_filter,
-            storyitem_filter,
-            latest_stamps=latest_stamps,
-            reels=download_reels,
-        )
-        if anonymous_retry_profiles:
-            instaloader.context.log("Downloading anonymously: {}"
-                                    .format(' '.join([p.username for p in anonymous_retry_profiles])))
-            with instaloader.anonymous_copy() as anonymous_loader:
-                anonymous_loader.download_profiles(
-                    anonymous_retry_profiles,
-                    download_profile_pic,
-                    download_posts,
-                    download_tagged,
-                    download_igtv,
-                    fast_update=fast_update,
-                    post_filter=post_filter,
-                    latest_stamps=latest_stamps,
-                    reels=download_reels
-                )
+        if relation_listing is None:
+            instaloader.download_profiles(
+                profiles,
+                download_profile_pic,
+                download_posts,
+                download_tagged,
+                download_igtv,
+                download_highlights,
+                download_stories,
+                fast_update,
+                post_filter,
+                storyitem_filter,
+                latest_stamps=latest_stamps,
+                reels=download_reels,
+            )
+
     except KeyboardInterrupt:
         print("\nInterrupted by user.", file=sys.stderr)
         exit_code = ExitCode.USER_ABORTED
     except AbortDownloadException as exc:
         print("\nDownload aborted: {}.".format(exc), file=sys.stderr)
         exit_code = ExitCode.DOWNLOAD_ABORTED
-    # Save session if it is useful
     if instaloader.context.is_logged_in:
         instaloader.save_session_to_file(sessionfile)
-    # User might be confused if Instaloader does nothing
-    if not targetlist:
+    if not targetlist and relation_listing is None:
         if instaloader.context.is_logged_in:
-            # Instaloader did at least save a session file
             instaloader.context.log("No targets were specified, thus nothing has been downloaded.")
         else:
-            # Instaloader did not do anything
             instaloader.context.log("usage:" + usage_string())
             exit_code = ExitCode.INIT_FAILURE
     return exit_code
 
 
+def _relation_from_args(args: Namespace) -> tuple[str, str] | None:
+    for relation in ('following', 'followers'):
+        target = getattr(args, f'list_{relation}')
+        if target is None:
+            continue
+        if args.profile or not (args.login or args.load_cookies):
+            raise InvalidArgumentException(f'--list-{relation} requires --login or --load-cookies '
+                                           'and accepts at most one profile.')
+        if target:
+            target = target.removeprefix('@')
+            if not re.fullmatch(browserpages.NAME, target):
+                raise InvalidArgumentException(f'--list-{relation} expects an Instagram username.')
+        return relation, target.lower()
+    return None
+
+
+def _scan_tasks_from_args(args: Namespace) -> list[tuple[str, ScanTask]]:
+    if args.config is None:
+        if args.task is not None:
+            raise InvalidArgumentException('--task requires --config.')
+        return []
+    if any((args.relation, args.profile, args.login is not None, args.load_cookies is not None)):
+        raise InvalidArgumentException('--config cannot be combined with targets, --login, --load-cookies, '
+                                       '--list-following or --list-followers.')
+    if any((args.no_profile_pic, args.profile_pic_only, args.no_posts, args.stories_only, args.stories,
+            args.highlights, args.tagged, args.reels, args.igtv)):
+        raise InvalidArgumentException('Select profile sections in the scan config instead of using section flags.')
+    tasks = load_scan_tasks(args.config, args.task)
+    if len({task.login for _, task in tasks}) > 1 and (args.sessionfile is not None or args.password is not None):
+        raise InvalidArgumentException('Cannot share --sessionfile or --password across different login accounts.')
+    return tasks
+
+
+def _task_args(args: Namespace, task: ScanTask) -> Namespace:
+    sections = task.sections
+    return Namespace(**(vars(args) | {
+        'login': task.login,
+        'profile': task.targets,
+        'sessionfile': task.sessionfile if args.sessionfile is None else args.sessionfile,
+        'dirname_pattern': task.dirname_pattern if args.dirname_pattern is None else args.dirname_pattern,
+        'no_profile_pic': 'profile-pic' not in sections,
+        'no_posts': 'posts' not in sections,
+        'stories': 'stories' in sections,
+        'highlights': 'highlights' in sections,
+        'tagged': 'tagged' in sections,
+        'reels': 'reels' in sections,
+        'igtv': 'igtv' in sections,
+    }))
+
+
+def _run_download(args: Namespace, request_log: Optional[RequestLog], *, task_name: Optional[str] = None,
+                  exclude_followee_ids: frozenset[int] = frozenset()) -> ExitCode:
+    loader = Instaloader(sleep=not args.no_sleep, quiet=args.quiet, user_agent=args.user_agent,
+                         headless=None if args.headless is None else args.headless == 'true',
+                         dirname_pattern=args.dirname_pattern, filename_pattern=args.filename_pattern,
+                         download_pictures=not args.no_pictures,
+                         download_videos=not args.no_videos, download_video_thumbnails=not args.no_video_thumbnails,
+                         download_geotags=args.geotags,
+                         download_comments=args.comments, save_metadata=not args.no_metadata_json,
+                         compress_json=not args.no_compress_json,
+                         post_metadata_txt_pattern=args.post_metadata_txt_pattern,
+                         storyitem_metadata_txt_pattern=args.storyitem_metadata_txt_pattern,
+                         max_connection_attempts=args.max_connection_attempts,
+                         request_timeout=args.request_timeout,
+                         resume_prefix=args.resume_prefix,
+                         check_resume_bbd=not args.use_aged_resume_files,
+                         slide=args.slide,
+                         fatal_status_codes=args.abort_on,
+                         iphone_support=not args.no_iphone,
+                         title_pattern=args.title_pattern,
+                         sanitize_paths=args.sanitize_paths)
+    try:
+        if request_log is not None:
+            loader.context._transport.request_log = request_log
+        if task_name is not None:
+            loader.context.log(f'Running scan task {task_name!r}.')
+        loader.context.retry_429 = args.retry_429
+        relation: tuple[str, str] | None = args.relation
+        listing = None if relation is None else (*relation, sys.stdout)
+        if listing and isinstance(listing[2], TextIOWrapper) and not listing[2].isatty():
+            listing[2].reconfigure(encoding='utf-8')
+        with (redirect_stdout(sys.stderr) if listing else nullcontext()):
+            exit_code = _main(loader,
+                              args.profile,
+                              username=args.login.lower() if args.login is not None else None,
+                              password=args.password,
+                              sessionfile=args.sessionfile,
+                              download_profile_pic=not args.no_profile_pic or args.profile_pic_only,
+                              download_posts=not (args.no_posts or args.stories_only or args.profile_pic_only),
+                              download_stories=args.stories or args.stories_only,
+                              download_highlights=args.highlights,
+                              download_tagged=args.tagged,
+                              download_reels=args.reels,
+                              download_igtv=args.igtv,
+                              fast_update=args.fast_update,
+                              latest_stamps_file=args.latest_stamps,
+                              max_count=args.count,
+                              post_filter_str=args.post_filter,
+                              storyitem_filter_str=args.storyitem_filter,
+                              browser=args.load_cookies,
+                              cookiefile=args.cookiefile,
+                              relation_listing=listing,
+                              exclude_followee_ids=exclude_followee_ids)
+        if exit_code == ExitCode.SUCCESS and loader.has_stored_errors:
+            return ExitCode.NON_FATAL_ERROR
+        return exit_code
+    finally:
+        loader.close()
+
+
 def main():
     parser = ArgumentParser(description=__doc__, add_help=False, usage=usage_string(),
-                            epilog="The complete documentation can be found at "
-                                   "https://instaloader.github.io/.",
+                            epilog="Camoufox fork. See docs/usage.md in this checkout.",
                             fromfile_prefix_chars='+')
 
     g_targets = parser.add_argument_group("What to Download",
                                           "Specify a list of targets. For each of these, Instaloader creates a folder "
-                                          "and downloads all posts. The following targets are supported:")
+                                          "and downloads posts exposed by the page:")
     g_targets.add_argument('profile', nargs='*',
-                           help="Download profile. If an already-downloaded profile has been renamed, Instaloader "
-                                "automatically finds it by its unique ID and renames the folder likewise.")
+                           help="Download posts visible on a profile.")
     g_targets.add_argument('_at_profile', nargs='*', metavar="@profile",
                            help="Download all followees of profile. Requires login. "
                                 "Consider using :feed rather than @yourself.")
@@ -376,6 +469,14 @@ def main():
                            help="Re-Download the given object.")
     g_targets.add_argument('_fromfile', nargs='*', metavar="+args.txt",
                            help="Read targets (and options) from given textfile.")
+    g_rel = g_targets.add_mutually_exclusive_group()
+    g_rel.add_argument('--list-following', nargs='?', const='', metavar='PROFILE',
+                       help='Print accounts followed by PROFILE (default: your login account). Requires login.')
+    g_rel.add_argument('--list-followers', nargs='?', const='', metavar='PROFILE',
+                       help='Print accounts following PROFILE (default: your login account). Requires login.')
+    g_targets.add_argument('--config', metavar='FILE', help='Read a profile scan task from a TOML file.')
+    g_targets.add_argument('--task', nargs='+', action='extend', metavar='NAME',
+                           help='Run the selected tasks from --config in the given order.')
 
     g_post = parser.add_argument_group("What to Download of each Post")
 
@@ -390,7 +491,7 @@ def main():
     g_post.add_argument('--slide', action='store',
                         help='Set what image/interval of a sidecar you want to download.')
     g_post.add_argument('--no-pictures', action='store_true',
-                        help='Do not download post pictures. Cannot be used together with --fast-update. '
+                        help='Do not download post pictures. '
                              'Implies --no-video-thumbnails, does not imply --no-videos.')
     g_post.add_argument('-V', '--no-videos', action='store_true',
                         help='Do not download videos.')
@@ -433,8 +534,8 @@ def main():
     g_cond = parser.add_argument_group("Which Posts to Download")
 
     g_cond.add_argument('-F', '--fast-update', action='store_true',
-                        help='For each target, stop when encountering the first already-downloaded picture. This '
-                             'flag is recommended when you use Instaloader to update your personal Instagram archive.')
+                        help='Skip locally archived posts by shortcode and continue scanning. Existing media files '
+                             'are skipped in all modes.')
     g_cond.add_argument('--latest-stamps', nargs='?', metavar='STAMPSFILE', const=get_default_stamps_filename(),
                         help='Store the timestamps of latest media scraped for each profile. This allows updating '
                              'your personal Instagram archive even if you delete the destination directories. '
@@ -448,7 +549,7 @@ def main():
                              'Must be a syntactically valid python expression. Variables are evaluated to '
                              'instaloader.StoryItem attributes.')
 
-    g_cond.add_argument('-c', '--count',
+    g_cond.add_argument('-c', '--count', type=int,
                         help='Do not attempt to download more than COUNT posts. '
                              'Applies to #hashtag, %%location_id, :feed, and :saved.')
 
@@ -473,6 +574,8 @@ def main():
                               'there is not yet a valid session file.')
 
     g_how = parser.add_argument_group('How to Download')
+    g_how.add_argument('--headless', choices=('true', 'false'),
+                       help='Hide the Camoufox window (true) or show it (false), overriding INSTALOADER_CAMOUFOX_HEADED.')
     g_how.add_argument('--dirname-pattern',
                        help='Name of directory where to store posts. {profile} is replaced by the profile name, '
                             '{target} is replaced by the target you specified, i.e. either :feed, #hashtag or the '
@@ -498,7 +601,7 @@ def main():
                             'when interrupted.')
     g_how.add_argument('--use-aged-resume-files', action='store_true', help=SUPPRESS)
     g_how.add_argument('--user-agent',
-                       help='User Agent to use for HTTP requests. Defaults to \'{}\'.'.format(default_user_agent()))
+                       help='Optional browser User-Agent. By default Camoufox uses its own.')
     g_how.add_argument('-S', '--no-sleep', action='store_true', help=SUPPRESS)
     g_how.add_argument('--max-connection-attempts', metavar='N', type=int, default=3,
                        help='Maximum number of connection attempts until a request is aborted. Defaults to 3. If a '
@@ -510,20 +613,29 @@ def main():
     g_how.add_argument('--abort-on', type=http_status_code_list, metavar="STATUS_CODES",
                        help='Comma-separated list of HTTP status codes that cause Instaloader to abort, bypassing all '
                             'retry logic.')
+    g_how.add_argument('--retry-429', action='store_true',
+                       help='Pause and retry temporary HTTP 429 responses without restarting the download. '
+                            'Does not retry credential submissions or override --abort-on 429.')
     g_how.add_argument('--no-iphone', action='store_true',
-                        help='Do not attempt to download iPhone version of images and videos.')
+                        help='Compatibility option. The browser backend does not use a mobile API.')
 
     g_misc = parser.add_argument_group('Miscellaneous Options')
     g_misc.add_argument('-q', '--quiet', action='store_true',
                         help='Disable user interaction, i.e. do not print messages (except errors) and fail '
                              'if login credentials are needed but not given. This makes Instaloader suitable as a '
                              'cron job.')
+    g_misc.add_argument('--request-log', metavar='FILE',
+                        help='Write sanitized browser request/response events to a new JSON Lines file.')
     g_misc.add_argument('-h', '--help', action='help', help='Show this help message and exit.')
     g_misc.add_argument('--version', action='version', help='Show version number and exit.',
                         version=__version__)
 
     args = parser.parse_args()
+    request_log = None
+    exit_code = ExitCode.UNEXPECTED_ERROR
     try:
+        args.relation = _relation_from_args(args)
+        tasks = _scan_tasks_from_args(args)
         if (args.login is None and args.load_cookies is None) and (args.stories or args.stories_only):
             print("Login is required to download stories.", file=sys.stderr)
             args.stories = False
@@ -547,68 +659,52 @@ def main():
 
         if args.no_resume and args.resume_prefix:
             raise InvalidArgumentException("--no-resume and --resume-prefix given; That contradicts.")
-        resume_prefix = (args.resume_prefix if args.resume_prefix else 'iterator') if not args.no_resume else None
-
-        if args.no_pictures and args.fast_update:
-            raise InvalidArgumentException('--no-pictures and --fast-update cannot be used together.')
+        args.resume_prefix = None if args.no_resume else (args.resume_prefix or 'iterator')
+        args.post_metadata_txt_pattern = post_metadata_txt_pattern
+        args.storyitem_metadata_txt_pattern = storyitem_metadata_txt_pattern
 
         if args.login and args.load_cookies:
             raise InvalidArgumentException('--load-cookies and --login cannot be used together.')
 
-        # Determine what to download
-        download_profile_pic = not args.no_profile_pic or args.profile_pic_only
-        download_posts = not (args.no_posts or args.stories_only or args.profile_pic_only)
-        download_stories = args.stories or args.stories_only
-
-        loader = Instaloader(sleep=not args.no_sleep, quiet=args.quiet, user_agent=args.user_agent,
-                             dirname_pattern=args.dirname_pattern, filename_pattern=args.filename_pattern,
-                             download_pictures=not args.no_pictures,
-                             download_videos=not args.no_videos, download_video_thumbnails=not args.no_video_thumbnails,
-                             download_geotags=args.geotags,
-                             download_comments=args.comments, save_metadata=not args.no_metadata_json,
-                             compress_json=not args.no_compress_json,
-                             post_metadata_txt_pattern=post_metadata_txt_pattern,
-                             storyitem_metadata_txt_pattern=storyitem_metadata_txt_pattern,
-                             max_connection_attempts=args.max_connection_attempts,
-                             request_timeout=args.request_timeout,
-                             resume_prefix=resume_prefix,
-                             check_resume_bbd=not args.use_aged_resume_files,
-                             slide=args.slide,
-                             fatal_status_codes=args.abort_on,
-                             iphone_support=not args.no_iphone,
-                             title_pattern=args.title_pattern,
-                             sanitize_paths=args.sanitize_paths)
-        exit_code = _main(loader,
-                          args.profile,
-                          username=args.login.lower() if args.login is not None else None,
-                          password=args.password,
-                          sessionfile=args.sessionfile,
-                          download_profile_pic=download_profile_pic,
-                          download_posts=download_posts,
-                          download_stories=download_stories,
-                          download_highlights=args.highlights,
-                          download_tagged=args.tagged,
-                          download_reels=args.reels,
-                          download_igtv=args.igtv,
-                          fast_update=args.fast_update,
-                          latest_stamps_file=args.latest_stamps,
-                          max_count=int(args.count) if args.count is not None else None,
-                          post_filter_str=args.post_filter,
-                          storyitem_filter_str=args.storyitem_filter,
-                          browser=args.load_cookies,
-                          cookiefile=args.cookiefile)
-        loader.close()
-        if loader.has_stored_errors:
-            exit_code = ExitCode.NON_FATAL_ERROR
+        if args.request_log:
+            try:
+                request_log = RequestLog(args.request_log)
+            except OSError as err:
+                raise InvalidArgumentException(f'Cannot create request log: {err}') from err
+            request_log.event('run_start')
+        if not tasks:
+            exit_code = _run_download(args, request_log)
+        else:
+            task_exit_code = ExitCode.SUCCESS
+            for name, task in tasks:
+                result = _run_download(_task_args(args, task), request_log, task_name=name,
+                                       exclude_followee_ids=task.exclude_ids)
+                if result != ExitCode.SUCCESS:
+                    task_exit_code = result
+                if result not in (ExitCode.SUCCESS, ExitCode.NON_FATAL_ERROR):
+                    break
+            exit_code = task_exit_code
     except InvalidArgumentException as err:
         print(err, file=sys.stderr)
         exit_code = ExitCode.INIT_FAILURE
     except LoginException as err:
         print(err, file=sys.stderr)
         exit_code = ExitCode.LOGIN_FAILURE
+    except AbortDownloadException as err:
+        print(f'Download aborted: {err}', file=sys.stderr)
+        exit_code = ExitCode.DOWNLOAD_ABORTED
+    except KeyboardInterrupt:
+        print('\nInterrupted by user.', file=sys.stderr)
+        exit_code = ExitCode.USER_ABORTED
     except InstaloaderException as err:
-        print("Fatal error: %s" % err)
+        print("Fatal error: %s" % err, file=sys.stderr if args.relation else None)
         exit_code = ExitCode.UNEXPECTED_ERROR
+    finally:
+        if request_log is not None:
+            try:
+                request_log.event('run_end', exit_code=int(exit_code))
+            finally:
+                request_log.close()
     sys.exit(exit_code)
 
 

@@ -1,31 +1,23 @@
-name: PyLint and MyPy
+name: Check checkout
 
 on: [push, pull_request]
+permissions:
+  contents: read
 
 jobs:
-  lint:
-    name: PyLint and MyPy
+  check:
     runs-on: ubuntu-latest
     strategy:
-      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+        python: ['3.13', '3.14']
     steps:
-      - name: Checkout Instaloader Repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          persist-credentials: false
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: 'pipenv'
-      - name: Install Dependencies
-        run: |
-          python -m pip install pipenv==2026.10.3
-          pipenv --python `python --version | grep -Eo '3\.[0-9]+'` sync --dev
-      - name: PyLint
-        if: matrix.python-version != '3.10'
-        run: pipenv --python `python --version | grep -Eo '3\.[0-9]+'` run pylint instaloader
-      - name: MyPy
-        run: pipenv --python `python --version | grep -Eo '3\.[0-9]+'` run mypy -m instaloader
+          python-version: ${{ matrix.python }}
+      - run: python run.py --setup
+      - run: python run.py --python -m pip install -e '.[dev]'
+      - run: python run.py --python -m pylint instaloader run.py
+      - run: python run.py --python -m mypy instaloader run.py
+      - run: python run.py --python -m playwright install-deps firefox
+      - run: python run.py --python -m unittest discover -s test -v
