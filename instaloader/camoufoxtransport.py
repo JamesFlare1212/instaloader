@@ -957,6 +957,7 @@ class CamoufoxTransport:
             msg = HTTPMessage()
             for header in wire.headers_array():
                 msg[header['name']] = header['value']
+            # pylint: disable-next=consider-using-with
             raw = SpooledTemporaryFile(max_size=1024 * 1024) if stream else BytesIO()
             try:
                 while (chunk := reader.evaluate(_READ)) is not None:

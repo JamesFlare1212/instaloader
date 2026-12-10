@@ -13,6 +13,8 @@ python run.py --python -m mypy instaloader run.py
 
 测试使用离线数据和本机 HTTP 服务，不需要 Instagram 账号。
 
+Pylint 只用 `.pylintrc` 列出的规则阻断 CI，不按分数、格式或复杂度指标阻断。格式、导入位置、内部接口和第三方私有 API 依赖由代码审查判断。确需豁免时限定到具体规则和代码行。
+
 ## 为什么移除旧 Windows EXE
 
 旧流水线改写 CLI 源码、从文档站复制图标，再用 PyInstaller 单文件模式打包并上传 Release。它收集 Python 包的数据，但没有交付匹配的 Camoufox Firefox；EXE 能显示帮助，不代表在干净机器上能启动浏览器。本 fork 只维护源码运行，不生成或发布二进制。
