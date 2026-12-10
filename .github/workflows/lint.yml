@@ -20,4 +20,4 @@ jobs:
       - run: python run.py --python -m pylint instaloader run.py
       - run: python run.py --python -m mypy instaloader run.py
       - run: python run.py --python -m playwright install-deps firefox
-      - run: python run.py --python -m unittest discover -s test -v
+      - run: xvfb-run -a python run.py --python -m unittest discover -s test -v
