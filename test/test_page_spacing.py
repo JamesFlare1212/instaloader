@@ -59,7 +59,6 @@ class PageSpacingTest(unittest.TestCase):
 
     def test_rate_limit_waits_are_bounded_and_respect_server_hint(self):
         self.ctx.sleep = False
-        self.ctx.retry_429 = True
         rate_limit = RateLimited('https://www.instagram.com/one', '5', additional=[
             ('https://www.instagram.com/two', 'Fri, 01 Jan 2027 00:15:00 GMT', 'Fri, 01 Jan 2027 00:00:00 GMT')])
         self.assertEqual(_retry_after('invalid', None), 0)

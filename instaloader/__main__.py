@@ -5,7 +5,7 @@ import datetime
 import os
 import re
 import sys
-from argparse import ArgumentParser, ArgumentTypeError, Namespace, SUPPRESS
+from argparse import ArgumentParser, ArgumentTypeError, BooleanOptionalAction, Namespace, SUPPRESS
 from contextlib import nullcontext, redirect_stdout
 from enum import IntEnum
 from io import TextIOWrapper
@@ -613,8 +613,9 @@ def main():
     g_how.add_argument('--abort-on', type=http_status_code_list, metavar="STATUS_CODES",
                        help='Comma-separated list of HTTP status codes that cause Instaloader to abort, bypassing all '
                             'retry logic.')
-    g_how.add_argument('--retry-429', action='store_true',
-                       help='Pause and retry temporary HTTP 429 responses without restarting the download. '
+    g_how.add_argument('--retry-429', action=BooleanOptionalAction, default=True,
+                       help='Retry temporary HTTP 429 responses by default after 5, 10, 20, 40 and 60 minutes '
+                            'or longer if requested by Retry-After. '
                             'Does not retry credential submissions or override --abort-on 429.')
     g_how.add_argument('--no-iphone', action='store_true',
                         help='Compatibility option. The browser backend does not use a mobile API.')

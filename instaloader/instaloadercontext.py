@@ -87,7 +87,7 @@ class InstaloaderContext:
         self._next_page_at: WeakKeyDictionary[requests.Session, float] = WeakKeyDictionary()
         self.quiet = quiet
         self.max_connection_attempts = max_connection_attempts
-        self.retry_429 = False
+        self.retry_429 = True
         del iphone_support
         self.iphone_support = False
 

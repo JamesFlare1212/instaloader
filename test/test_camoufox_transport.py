@@ -352,7 +352,6 @@ class BrowserPagesTest(unittest.TestCase):
         self.server.limited[path] = [(429, [('Retry-After', '420')]), (429, [])]
         logfile = self.root / 'requests.jsonl'
         log = self.ctx._transport.request_log = RequestLog(logfile)
-        self.ctx.retry_429 = True
         try:
             with (chdir(self.root), patch('instaloader.instaloadercontext.time', wraps=time) as clock):
                 clock.sleep.return_value = None
@@ -370,7 +369,6 @@ class BrowserPagesTest(unittest.TestCase):
             log.close()
 
     def test_retry_429_only_for_temporary_responses(self):
-        self.ctx.retry_429 = True
         path = '/ajax/bulk-route-definitions/'
         with chdir(self.root), patch('instaloader.instaloadercontext.time', wraps=time) as clock:
             clock.sleep.return_value = None
@@ -384,7 +382,6 @@ class BrowserPagesTest(unittest.TestCase):
             clock.sleep.assert_not_called()
 
     def test_media_and_session_check_resume_after_429(self):
-        self.ctx.retry_429 = True
         self.server.limited = {'/accounts/edit/': [(429, [])], '/asset.jpg': [(429, [])]}
         with chdir(self.root), patch('instaloader.instaloadercontext.time', wraps=time) as clock:
             clock.sleep.return_value = None
@@ -493,6 +490,7 @@ class BrowserPagesTest(unittest.TestCase):
         self.assertEqual([story.owner_username for story in self.loader.get_stories([8, 9, 7])], ['demo'])
         self.assertTrue(any('HTTP 404' in msg for msg in self.ctx.error_log))
         self.assertTrue(any('Incomplete story scan for empty' in msg for msg in self.ctx.error_log))
+        self.ctx.retry_429 = False
         self.server.restricted_paths.add('/stories/gone/')
         self.server.seen.clear()
         with self.assertRaises(AbortDownloadException):
@@ -685,6 +683,7 @@ class BrowserPagesTest(unittest.TestCase):
                 self.assertNotIn(req, guard.inflight)
 
     def test_restricted_editor_and_untrusted_login_form(self):
+        self.ctx.retry_429 = False
         cookie = requests.cookies.create_cookie('sessionid', 'restricted', domain='127.0.0.1')
         cookie.domain_specified = False
         self.ctx._session.cookies.set_cookie(cookie)
@@ -820,6 +819,7 @@ class BrowserPagesTest(unittest.TestCase):
         self.assertEqual(self.loader.test_login(), 'fixture')
         with self.assertRaises(AbortDownloadException):
             self.ctx.browser_page('/blocked/')
+        self.ctx.retry_429 = False
         with self.assertRaises(AbortDownloadException):
             self.ctx.browser_page('/denied/')
         with self.assertRaises(BadResponseException):

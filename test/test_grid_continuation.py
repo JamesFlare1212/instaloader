@@ -136,6 +136,7 @@ class CollectionTests(unittest.TestCase):
             self.ctx.release_collection(token)
             page = transport._tabs.collection.page
             transport._worker.submit(page.evaluate, "fetch('/deny').then(r=>r.text())").result()
+            self.ctx.retry_429 = False
             with TemporaryDirectory() as tmp, chdir(tmp):
                 with self.assertRaisesRegex(AbortDownloadException, 'HTTP 429') as error:
                     batch('/replacement/', replacement)
