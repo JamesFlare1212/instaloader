@@ -99,7 +99,7 @@ class CollectionTests(unittest.TestCase):
             seen.update(view.post_links())
             return view
 
-        with patch.object(browserpages, 'SITE', origin), patch('instaloader.camoufoxtransport._media_url',
+        with patch.object(browserpages, 'SITE', origin), patch('instaloader.camoucattransport._media_url',
                                                               lambda url: url == origin + '/asset'):
             first = batch()
             transport = self.ctx._transport

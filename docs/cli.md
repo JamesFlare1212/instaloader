@@ -6,7 +6,7 @@
 
 | 参数 | 用法 |
 | --- | --- |
-| `--setup` | 单独运行 `python run.py --setup`：创建或复用 `.venv/`，安装本仓库及依赖，并安装 Camoufox。不能与下载选项组合。 |
+| `--setup` | 单独运行 `python run.py --setup`：创建或复用 `.venv/`，安装本仓库及依赖，并安装 Camoucat。不能与下载选项组合。 |
 | `--python` | 仅用作第一个参数；将后续参数交给 `.venv/` 的 Python，而不是下载器。例如 `python run.py --python -m pip list`。 |
 | `-h`、`--help` | 显示下载器的常用参数和本机默认路径后退出。本文也列出了帮助中隐藏的兼容选项。 |
 | `--version` | 输出当前下载器版本后退出。 |
@@ -108,8 +108,8 @@
 
 | 参数 | 用法 |
 | --- | --- |
-| `--headless true`、`--headless false` | `true` 隐藏浏览器窗口，`false` 显示窗口。显式指定时优先于环境变量；省略整个选项时默认无头，除非设置了 `INSTALOADER_CAMOUFOX_HEADED=1`。 |
-| `--user-agent 字符串` | 指定浏览器 User-Agent；默认使用 Camoufox 自身的值。 |
+| `--headless true`、`--headless false` | `true` 隐藏浏览器窗口，`false` 显示窗口。显式指定时优先于环境变量；省略整个选项时默认无头，除非设置了 `INSTALOADER_CAMOUCAT_HEADED=1`。 |
+| `--user-agent 字符串` | 指定浏览器 User-Agent；默认使用 Camoucat 自身的值。 |
 | `-S`、`--no-sleep` | 关闭常规换页间隔和媒体连接错误重试前的等待；不关闭 429 冷却。 |
 | `--max-connection-attempts N` | 媒体传输发生可重试的连接错误时，最多尝试 N 次（含首次），默认 `3`；设为 `1` 不重试。请用正整数，本 fork 的媒体重试不支持用 `0` 无限重试。 |
 | `--request-timeout 秒` | 单次请求超时，默认 `300` 秒，可用小数。每批帖子列表也受此时限约束（设为 `0` 时列表仍限 `300` 秒）；超时会重建下载浏览器，不把未读完的列表算作完成。不是整个任务的时限。 |

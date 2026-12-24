@@ -20,7 +20,7 @@ from instaloader import (AbortDownloadException, BadResponseException, BrowserVe
                          Post, PrivateProfileNotFollowedException,
                          Profile, TopSearchResults, TwoFactorAuthRequiredException, load_structure_from_file)
 from instaloader.__main__ import _main, get_cookies_from_instagram
-from instaloader.camoufoxtransport import _cookies
+from instaloader.camoucattransport import _cookies
 from instaloader.lateststamps import LatestStamps
 from instaloader.requestlog import RequestLog
 
@@ -342,8 +342,8 @@ class BrowserPagesTest(unittest.TestCase):
         cookie.domain_specified = False
         self.ctx._session.cookies.set_cookie(cookie)
         for p in (patch('instaloader.browserpages.SITE', self.origin),
-                  patch('instaloader.camoufoxtransport._PROFILE_EDITOR', self.origin+'/accounts/edit/'),
-                  patch('instaloader.camoufoxtransport._media_url', lambda url: url.startswith(self.origin+'/asset.')),
+                  patch('instaloader.camoucattransport._PROFILE_EDITOR', self.origin+'/accounts/edit/'),
+                  patch('instaloader.camoucattransport._media_url', lambda url: url.startswith(self.origin+'/asset.')),
                   patch.object(requests.adapters.HTTPAdapter, 'send', side_effect=AssertionError('Python network'))):
             p.start(); self.addCleanup(p.stop)
 
@@ -608,7 +608,7 @@ class BrowserPagesTest(unittest.TestCase):
             with self.ctx.head(url) as info:
                 self.assertEqual(int(info.headers['Content-Length']), len(MEDIA))
             other = url.replace('127.0.0.1', 'localhost')
-            with patch('instaloader.camoufoxtransport._media_url', lambda u: u.split('?')[0] == other):
+            with patch('instaloader.camoucattransport._media_url', lambda u: u.split('?')[0] == other):
                 with self.ctx.get_raw(other + '?cdn-cookie') as image:
                     self.assertEqual(image.content, MEDIA)
                 with self.ctx.head(other) as info:
@@ -654,7 +654,7 @@ class BrowserPagesTest(unittest.TestCase):
             self.assertEqual([r.status_code for r in image.history], [302])
         with self.ctx.head(url) as info:
             self.assertEqual(info.status_code, 200)
-        with patch('instaloader.camoufoxtransport._media_url', lambda u: u == other):
+        with patch('instaloader.camoucattransport._media_url', lambda u: u == other):
             with self.ctx.head(other) as info:
                 self.assertEqual(info.status_code, 200)
         with self.assertRaises(InvalidArgumentException):
@@ -667,7 +667,7 @@ class BrowserPagesTest(unittest.TestCase):
             self.assertFalse(any('/.instaloader-' in value for value in h.values()))
 
     def test_editor_login_subframe_failure_is_not_main_document_failure(self):
-        from instaloader.camoufoxtransport import _AccountGuard, _PROFILE_EDITOR
+        from instaloader.camoucattransport import _AccountGuard, _PROFILE_EDITOR
         for main, credential_entry, failure, blocked in ((False, False, 'SEC_ERROR_UNKNOWN', False),
                                                         (True, False, 'SEC_ERROR_UNKNOWN', True),
                                                         (False, True, 'SEC_ERROR_UNKNOWN', True),

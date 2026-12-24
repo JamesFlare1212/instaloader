@@ -11,7 +11,7 @@ python run.py --login YOUR_USERNAME --dirname-pattern .download/{target} --reels
 python run.py --help
 ```
 
-- 默认无头运行；设置 `INSTALOADER_CAMOUFOX_HEADED=1` 可显示窗口。单次运行可用 `--headless true` 隐藏窗口，或用 `--headless false` 显示窗口；命令行优先于环境变量。
+- 默认无头运行；设置 `INSTALOADER_CAMOUCAT_HEADED=1` 可显示窗口。未设置时兼容旧变量 `INSTALOADER_CAMOUFOX_HEADED`。单次运行可用 `--headless true` 隐藏窗口，或用 `--headless false` 显示窗口；命令行优先于环境变量。
 - 登录时，程序只在已检查的表单中填写凭据。若 Instagram 打开网页验证码页面，请用 `--headless false`，并在同一浏览器窗口完成验证；核对登录账号后才会继续。
 - 列表按视口或面板高度滚动。同一会话读完内容页后，下一次内容导航至少间隔 2 至 6 秒，最常见约 3 秒。下载、写文件和其他操作耗时计入间隔；首个内容页、登录、会话检查和页内操作不额外等待。`--no-sleep` 可关闭换页间隔，但不跳过 `--retry-429` 的冷却。
 - 遇到临时 HTTP 429 时，默认按 5、10、20、40、60 分钟递增冷却；如果 `Retry-After` 更长则按服务器要求等待。只重试当前读取或下载，不重发密码或验证码；最多重试五次。可用 `--no-retry-429` 关闭。登录验证、明确拒绝访问和 `--abort-on 429` 不走这条重试路径。

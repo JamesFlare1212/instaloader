@@ -1,4 +1,4 @@
-"""Requests transport backed by the Camoufox Firefox network stack."""
+"""Requests transport backed by the Camoucat Firefox network stack."""
 
 import base64
 import json
@@ -16,8 +16,8 @@ from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 from uuid import uuid4
 
 import requests
-from camoufox.browser_pin import load_pin
-from camoufox.pkgman import launch_path
+from camoucore.camoucat.browser_pin import load_pin
+from camoucore.camoucat.pkgman import launch_path
 from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout, sync_playwright
 from requests.adapters import BaseAdapter
 from requests.cookies import extract_cookies_to_jar
@@ -73,8 +73,8 @@ WORK = Path(__file__).resolve().parents[1] / '.work'
 def browser_dir() -> Path:
     pin = load_pin()
     if pin is None:
-        raise RuntimeError('The installed Camoufox package has no paired browser release.')
-    return WORK / 'camoufox' / pin.spec
+        raise RuntimeError('The installed Camoucat package has no paired browser release.')
+    return WORK / 'camoucat' / pin.spec
 
 
 def _cookies(request):
@@ -612,7 +612,7 @@ class _SessionAdapter(BaseAdapter):
         self.transport.close_session(self.session)
 
 
-class CamoufoxTransport:
+class CamoucatTransport:
     """One lazy, thread-confined browser per loader. Sessions share no browser storage."""
 
     def __init__(self, *, headless: bool):
@@ -654,7 +654,7 @@ class CamoufoxTransport:
             return self._pw.firefox.launch(executable_path=binary, env=env, firefox_user_prefs=prefs,
                                            headless=self.headless)
         except Exception as err:
-            raise requests.ConnectionError('Cannot launch Camoufox. Install its system dependencies and run '
+            raise requests.ConnectionError('Cannot launch Camoucat. Install its system dependencies and run '
                                            '`python run.py --setup`.') from err
 
     def _get_browser(self):
@@ -880,7 +880,7 @@ class CamoufoxTransport:
         if settings['cert'] or isinstance(settings['verify'], str):
             raise requests.exceptions.SSLError('Use the Firefox trust store for custom certificates.')
         if self._worker is None:
-            raise requests.ConnectionError('Camoufox transport has been closed')
+            raise requests.ConnectionError('Camoucat transport has been closed')
         proxy = select_proxy(_PROFILE_EDITOR, settings['proxies'])
         try:
             name, updated = self._worker.submit(self._read_editor, cookies, timeout, request.headers.get('User-Agent'),
@@ -909,16 +909,16 @@ class CamoufoxTransport:
         if isinstance(timeout, tuple):
             timeout = timeout[1] or timeout[0]
         if self._worker is None:
-            raise requests.ConnectionError('Camoufox transport has been closed')
+            raise requests.ConnectionError('Camoucat transport has been closed')
         try:
             proxy = select_proxy(request.url, proxies)
             return self._worker.submit(self._send, session, request, stream, timeout, verify, proxy).result()
         except BrowserTimeout as err:
-            raise requests.Timeout('Camoufox request timed out', request=request) from err
+            raise requests.Timeout('Camoucat request timed out', request=request) from err
         except BrowserError as err:
             if 'TimeoutError' in str(err):
-                raise requests.Timeout('Camoufox request timed out', request=request) from err
-            raise requests.ConnectionError('Camoufox network request failed', request=request) from err
+                raise requests.Timeout('Camoucat request timed out', request=request) from err
+            raise requests.ConnectionError('Camoucat network request failed', request=request) from err
 
     def _send(self, session, request, stream, timeout, verify, proxy):
         parsed = urlsplit(request.url)

@@ -131,7 +131,7 @@ class CliContracts(unittest.TestCase):
                     self.assertIs(copy.context._transport.headless, expected)
                 return cli.ExitCode.SUCCESS
 
-            with self.subTest(argv=argv, headed=headed), patch.dict(os.environ, {'INSTALOADER_CAMOUFOX_HEADED': headed}), \
+            with self.subTest(argv=argv, headed=headed), patch.dict(os.environ, {'INSTALOADER_CAMOUCAT_HEADED': headed}), \
                  patch.object(cli.sys, 'argv', ['instaloader', *argv, 'fixture']), patch.object(cli, '_main', check), \
                  self.assertRaises(SystemExit) as result:
                 cli.main()

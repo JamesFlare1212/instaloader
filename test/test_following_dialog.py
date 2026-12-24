@@ -7,14 +7,14 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from camoufox.pkgman import launch_path
+from camoucore.camoucat.pkgman import launch_path
 from playwright.sync_api import sync_playwright
 
 from instaloader import (AbortDownloadException, BadResponseException, Instaloader, InvalidArgumentException,
                          Profile, get_json_structure)
 from instaloader import __main__ as cli, browserpages
 from instaloader.__main__ import ExitCode, _main
-from instaloader.camoufoxtransport import browser_dir
+from instaloader.camoucattransport import browser_dir
 
 
 class FollowingDialogTest(unittest.TestCase):

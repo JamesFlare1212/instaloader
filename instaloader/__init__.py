@@ -6,7 +6,7 @@ import sys
 if sys.version_info < (3, 13):
     raise RuntimeError('This fork requires Python 3.13 or newer.')
 
-__version__ = '4.16+camoufox'
+__version__ = '4.16+camoucat'
 
 
 from .exceptions import *

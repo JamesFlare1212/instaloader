@@ -443,7 +443,7 @@ def _run_download(args: Namespace, request_log: Optional[RequestLog], *, task_na
 
 def main():
     parser = ArgumentParser(description=__doc__, add_help=False, usage=usage_string(),
-                            epilog="Camoufox fork. See docs/usage.md in this checkout.",
+                            epilog="Camoucat fork. See docs/usage.md in this checkout.",
                             fromfile_prefix_chars='+')
 
     g_targets = parser.add_argument_group("What to Download",
@@ -575,7 +575,7 @@ def main():
 
     g_how = parser.add_argument_group('How to Download')
     g_how.add_argument('--headless', choices=('true', 'false'),
-                       help='Hide the Camoufox window (true) or show it (false), overriding INSTALOADER_CAMOUFOX_HEADED.')
+                       help='Hide the Camoucat window (true) or show it (false), overriding INSTALOADER_CAMOUCAT_HEADED.')
     g_how.add_argument('--dirname-pattern',
                        help='Name of directory where to store posts. {profile} is replaced by the profile name, '
                             '{target} is replaced by the target you specified, i.e. either :feed, #hashtag or the '
@@ -601,7 +601,7 @@ def main():
                             'when interrupted.')
     g_how.add_argument('--use-aged-resume-files', action='store_true', help=SUPPRESS)
     g_how.add_argument('--user-agent',
-                       help='Optional browser User-Agent. By default Camoufox uses its own.')
+                       help='Optional browser User-Agent. By default Camoucat uses its own.')
     g_how.add_argument('-S', '--no-sleep', action='store_true', help=SUPPRESS)
     g_how.add_argument('--max-connection-attempts', metavar='N', type=int, default=3,
                        help='Maximum number of connection attempts until a request is aborted. Defaults to 3. If a '

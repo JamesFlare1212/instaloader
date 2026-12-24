@@ -16,7 +16,7 @@ import requests
 import requests.utils
 
 from . import browserpages
-from .camoufoxtransport import CamoufoxTransport, browser_cookie_records, cookie_jar_from_browser
+from .camoucattransport import CamoucatTransport, browser_cookie_records, cookie_jar_from_browser
 from .exceptions import *
 from .requestlog import request_address
 
@@ -79,8 +79,9 @@ class InstaloaderContext:
 
         self.user_agent = user_agent if user_agent is not None else default_user_agent()
         self.request_timeout = request_timeout
-        self.headless = os.environ.get('INSTALOADER_CAMOUFOX_HEADED') != '1' if headless is None else headless
-        self._transport = CamoufoxTransport(headless=self.headless)
+        headed = os.environ.get('INSTALOADER_CAMOUCAT_HEADED', os.environ.get('INSTALOADER_CAMOUFOX_HEADED'))
+        self.headless = headed != '1' if headless is None else headless
+        self._transport = CamoucatTransport(headless=self.headless)
         self._session = self.get_anonymous_session()
         self.username: Optional[str] = None
         self.sleep = sleep

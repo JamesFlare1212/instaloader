@@ -1,12 +1,12 @@
-# Instaloader · Camoufox fork
+# Instaloader · Camoucat fork
 
-这个 fork 用 Playwright 驱动 Camoufox Firefox，读取 Instagram 页面实际展示的数据，不直接重放上游的私有 API。它保留 Instaloader 的归档格式，但不保证能遍历账号的全部历史内容。
+这个 fork 用 Playwright 驱动 Camoucat Firefox，读取 Instagram 页面实际展示的数据，不直接重放上游的私有 API。它保留 Instaloader 的归档格式，但不保证能遍历账号的全部历史内容。
 
 **仅支持 Python 3.13 及以上，从本仓库源码运行。** 本 fork 没有发布到 PyPI，也没有发布独立 EXE；按包名从 pip 下载得到的上游 Instaloader 不是这个版本。
 
 ## 快速开始：下载一个用户的帖子
 
-在仓库根目录运行以下命令，创建 `.venv/` 并安装依赖和 Camoufox 浏览器（首次需要联网）：
+在仓库根目录运行以下命令，创建或复用 `.venv/` 并安装依赖和 Camoucat 浏览器。从 Camoufox 升级也需要联网重新运行一次：
 
 ```sh
 python run.py --setup

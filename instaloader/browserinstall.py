@@ -1,10 +1,10 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
-from camoufox.browser_pin import load_pin
-from camoufox.pkgman import OS_NAME, RepoConfig, launch_path, tagged_versions, unzip, verify_sha256, webdl
+from camoucore.camoucat.browser_pin import load_pin
+from camoucore.camoucat.pkgman import OS_NAME, RepoConfig, launch_path, tagged_versions, unzip, verify_sha256, webdl
 
-from .camoufoxtransport import browser_dir
+from .camoucattransport import browser_dir
 
 
 def install():
@@ -14,10 +14,10 @@ def install():
         return
     pin = load_pin()
     if pin is None:
-        raise RuntimeError('Missing Camoufox browser pin.')
+        raise RuntimeError('Missing Camoucat browser pin.')
     config = RepoConfig.find_by_name(pin.repo_name)
     if config is None:
-        raise RuntimeError(f'Unknown Camoufox release source: {pin.repo_name}')
+        raise RuntimeError(f'Unknown Camoucat release source: {pin.repo_name}')
     assets = tagged_versions(config, pin.tag)
     asset = next((a for a in assets if a.version.full_string == pin.spec and a.sha256), None)
     if asset is None:
